@@ -1,0 +1,60 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dd-portal-network-policy
+  namespace: data-dictionary
+  labels:
+    app.kubernetes.io/name: data-portal
+    app.kubernetes.io/component: network-policy
+    app.kubernetes.io/part-of: data-dictionary
+spec:
+  podSelector:
+    matchLabels:
+      app: dd-portal
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    # Entra ID JWKS/OIDC, Microsoft Graph, Power BI REST API, optional public LLM endpoint.
+    # Block RFC1918 cluster/private networks and cloud metadata IP (169.254.169.254/32)
+    # to mitigate SSRF against internal cluster services and IMDS.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+    # Companion Data Dictionary REST API
+    - to:
+        - podSelector:
+            matchLabels:
+              app: dd-api
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Cluster DNS resolution (restricted to kube-system CoreDNS pods)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

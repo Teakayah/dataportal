@@ -1,0 +1,145 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      deploy_environment:
+        description: Target deployment environment
+        required: false
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-scan-push:
+    name: Build, Scan & Push Container Image
+    runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+      image_tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=ref,event=branch
+
+      - name: Build and push container image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan pushed image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Upload Trivy SARIF report
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+  validate-k8s-manifests:
+    name: Render & Validate Kubernetes Manifests
+    runs-on: ubuntu-latest
+    needs: [build-scan-push]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Render image tag and digest into temporary manifests
+        run: |
+          mkdir -p rendered-k8s
+          IMAGE_TAG="${{ needs.build-scan-push.outputs.image_tag }}"
+          IMAGE_DIGEST="${{ needs.build-scan-push.outputs.image_digest }}"
+          for f in k8s/*.yaml; do
+            sed \
+              -e "s|ghcr.io/org/data-portal:\${IMAGE_TAG}|${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}|g" \
+              -e "s|\${IMAGE_TAG}|${IMAGE_TAG}|g" \
+              "$f" > "rendered-k8s/$(basename "$f")"
+          done
+
+      - name: Schema-validate rendered manifests with kubeconform
+        uses: docker://ghcr.io/yannh/kubeconform:v0.6.7-alpine
+        with:
+          args: -strict -summary rendered-k8s/
+
+      - name: Upload rendered manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-manifests-${{ needs.build-scan-push.outputs.image_tag }}
+          path: rendered-k8s/
+          retention-days: 14
+
+  deploy-production:
+    name: Deploy to Production Cluster
+    runs-on: ubuntu-latest
+    needs: [build-scan-push, validate-k8s-manifests]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.deploy_environment == 'production'
+    environment: production
+    steps:
+      - name: Download rendered Kubernetes manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: k8s-manifests-${{ needs.build-scan-push.outputs.image_tag }}
+          path: rendered-k8s/
+
+      - name: Configure kubeconfig
+        if: vars.KUBE_ENABLED == 'true'
+        run: |
+          mkdir -p "$HOME/.kube"
+          printf '%s' "${{ secrets.KUBE_CONFIG_DATA }}" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Apply manifests and verify single-replica rollout
+        if: vars.KUBE_ENABLED == 'true'
+        run: |
+          kubectl apply -f rendered-k8s/
+          kubectl rollout status deployment/dd-portal -n data-dictionary --timeout=180s

@@ -1,0 +1,193 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dd-portal
+  namespace: data-dictionary
+  labels:
+    app.kubernetes.io/name: data-portal
+    app.kubernetes.io/component: portal
+    app.kubernetes.io/version: ${IMAGE_TAG}
+    app.kubernetes.io/part-of: data-dictionary
+    app.kubernetes.io/managed-by: kubectl
+spec:
+  # Single replica + Recreate strategy required because embedded DuckDB (USER_DATA_PATH)
+  # acquires an exclusive OS file lock on the shared dd-data RWO PVC.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dd-portal
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: dd-portal
+        app.kubernetes.io/name: data-portal
+        app.kubernetes.io/component: portal
+        app.kubernetes.io/version: ${IMAGE_TAG}
+        app.kubernetes.io/part-of: data-dictionary
+        app.kubernetes.io/managed-by: kubectl
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: portal
+          # Substitute ${IMAGE_TAG} with an immutable release tag or @sha256:<digest> in CD.
+          image: ghcr.io/org/data-portal:${IMAGE_TAG}
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+              ephemeral-storage: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "768Mi"
+              ephemeral-storage: "512Mi"
+          env:
+            - name: ENVIRONMENT
+              value: "production"
+            - name: ENABLE_MOCK_AUTH
+              value: "false"
+            - name: DEMO_DATA
+              value: "false"
+            - name: DUCKDB_CATALOG_PATH
+              value: "/data/dict.duckdb"
+            - name: USER_DATA_PATH
+              value: "/data/portal_user_data.duckdb"
+            - name: DD_APP_URL
+              value: "/dictionary"
+            - name: DD_API_URL
+              value: "http://dd-api-service:8080"
+            - name: ALLOWED_ORIGINS
+              value: "https://datadictionary.internal"
+            - name: TENANT_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: TENANT_ID
+            - name: CLIENT_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: CLIENT_ID
+            - name: API_AUDIENCE
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: API_AUDIENCE
+                  optional: true
+            - name: REDIRECT_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: REDIRECT_URI
+            - name: ADMIN_GROUPS
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: ADMIN_GROUPS
+            - name: EDITOR_GROUPS
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: EDITOR_GROUPS
+            - name: PBI_TENANT_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: PBI_TENANT_ID
+                  optional: true
+            - name: PBI_CLIENT_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: PBI_CLIENT_ID
+                  optional: true
+            - name: ASSISTANT_LLM_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: dd-config
+                  key: ASSISTANT_LLM_ENDPOINT
+                  optional: true
+            - name: CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: dd-secrets
+                  key: CLIENT_SECRET
+            - name: PBI_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: dd-secrets
+                  key: PBI_CLIENT_SECRET
+                  optional: true
+            - name: ASSISTANT_LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dd-secrets
+                  key: ASSISTANT_LLM_API_KEY
+                  optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /health/ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dd-data
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: dd-portal
+                topologyKey: kubernetes.io/hostname

@@ -1,0 +1,108 @@
+{
+  "app": {
+    "title": "Data Portal",
+    "badge": "Home",
+    "companion": "Data Dictionary",
+    "tagline": "Your single front door to business reports and trusted data."
+  },
+  "nav": {
+    "overview": "Home",
+    "workspaces": "Dashboards",
+    "search": "Search",
+    "assistant": "Guided Helper",
+    "dictionary": "Data Dictionary",
+    "admin": "Stewardship"
+  },
+  "auth": {
+    "eyebrow": "§ Enterprise Reporting & Data Portal",
+    "headline": "Your single front door to business reports and trusted data.",
+    "subcopy": "Open your team's live Power BI dashboards, verify what every metric means in the Business Data Dictionary, and find the right numbers for your decisions — automatically tailored to your department.",
+    "sign_in_entra": "Sign in with Single Sign-On",
+    "dev_personas": "Quick preview by department role",
+    "sign_out": "Sign out"
+  },
+  "overview": {
+    "eyebrow": "§ Enterprise Data Portal",
+    "headline": "Find the right report or metric definition.",
+    "lead": "Welcome to Data Portal — your central hub connecting live Power BI dashboards with plain-language metric definitions from the Data Dictionary, personalized for your role.",
+    "shelf_title": "My reference shelf",
+    "recent_title": "Recently opened",
+    "featured_title": "Featured dashboards",
+    "announcements_title": "What's new & updates",
+    "open_dictionary": "Open Data Dictionary",
+    "open_assistant": "Not sure where to look? Ask the Guided Helper",
+    "tables_granted": "verified datasets"
+  },
+  "pillar": {
+    "section_eyebrow": "§ How Data Portal works",
+    "section_title": "Everything you need to work with data confidently",
+    "1": {
+      "title": "Live Dashboards & Scorecards",
+      "desc": "Launch official Power BI reports for your department in one click. Every workspace shows only what is relevant to your role, with clear refresh schedules and owners.",
+      "cta": "Explore dashboards"
+    },
+    "2": {
+      "title": "Business Data Dictionary",
+      "desc": "Understand the exact meaning, calculation rules, and quality score behind every metric and column before presenting numbers in a meeting.",
+      "cta": "Browse definitions"
+    },
+    "3": {
+      "title": "Guided Discovery & Access",
+      "desc": "Looking for a specific KPI or need access to another team's workspace? Ask our guided helper in plain language or request access directly from the steward.",
+      "cta": "Ask the Guided Helper"
+    }
+  },
+  "search": {
+    "placeholder": "Search dashboards, workspaces, datasets, or metrics (e.g. Customer LTV)...",
+    "submit": "Search",
+    "all": "All resources",
+    "pbi_only": "Dashboards",
+    "tables_only": "Data Dictionary",
+    "empty_title": "No matching resources.",
+    "empty_body": "Try a shorter term, include additional workspaces to request access, or ask the Guided Helper."
+  },
+  "workspaces": {
+    "title": "Dashboards & workspaces",
+    "show_discoverable": "Include other teams' workspaces to request access",
+    "granted": "Available",
+    "restricted": "Request required",
+    "open_pbi": "Open in Power BI",
+    "inspect_lineage": "View definition",
+    "request_access": "Request access",
+    "pin": "Pin",
+    "pinned": "Pinned"
+  },
+  "assistant": {
+    "eyebrow": "§ Guided support",
+    "title": "Where do I find X?",
+    "subtitle": "Select what you need and describe your question in plain language. We match you to the right Power BI dashboard, verified dataset definition, or data steward.",
+    "step_intent": "1. What are you looking for?",
+    "step_domain": "2. Business area (optional)",
+    "step_question": "3. Describe your metric, report, or question",
+    "ask_button": "Find matching resources",
+    "results_title": "Recommended path"
+  },
+  "admin": {
+    "insights_tab": "Utilization insights",
+    "catalog_tab": "Catalog & access manager",
+    "requests_tab": "Access requests",
+    "sync_tab": "Sync & export"
+  },
+  "a11y": {
+    "skip_to_main": "Skip to main content",
+    "primary_nav": "Primary navigation",
+    "opens_new_tab": "opens in a new tab",
+    "search_overview_label": "Search dashboards, workspaces, datasets, or metrics",
+    "search_scope": "Filter search results by resource type",
+    "filter_by_domain": "Filter by business area",
+    "loading_portal": "Loading Data Portal...",
+    "reference_shelf": "Reference shelf and quick links",
+    "recommended_path": "Recommended resources",
+    "intent_group": "Resource intent",
+    "domain_group": "Business area filter",
+    "catalog_tabs": "Catalog management sections",
+    "role_preview": "Role view preview",
+    "search_results_none": "No matching resources found.",
+    "searching": "Searching resources..."
+  }
+}

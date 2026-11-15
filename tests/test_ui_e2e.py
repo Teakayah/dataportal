@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import sync_playwright
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def live_server(tmp_path_factory: pytest.TempPathFactory):
+    tmp_dir = tmp_path_factory.mktemp("e2e")
+    port = _free_port()
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENVIRONMENT": "development",
+            "ENABLE_MOCK_AUTH": "true",
+            "DEMO_DATA": "true",
+            "USER_DATA_PATH": str(tmp_dir / "e2e_portal.duckdb"),
+            "DUCKDB_CATALOG_PATH": str(tmp_dir / "missing_dict.duckdb"),
+            "DD_API_URL": "",
+        }
+    )
+    root = str(Path(__file__).resolve().parent.parent)
+    proc = subprocess.Popen(
+        [
+            "/opt/homebrew/bin/python3.11",
+            "-m",
+            "uvicorn",
+            "src.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        cwd=root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 15
+    import urllib.request
+
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{url}/health/ready", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.25)
+    else:
+        proc.terminate()
+        raise RuntimeError("Live server did not become ready in time.")
+
+    yield url
+    proc.terminate()
+    proc.wait(timeout=5)
+
+
+def test_portal_editorial_ui_end_to_end(live_server: str):
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.goto(live_server, wait_until="networkidle")
+
+        # Verify editorial warm paper background (#FAF7F0 -> rgb(250, 247, 240))
+        bg = page.evaluate("() => getComputedStyle(document.body).backgroundColor")
+        assert bg == "rgb(250, 247, 240)"
+
+        # Verify dynamic background animation, product description, and clean non-technical Sign-In copy
+        assert page.locator(".bg-canvas").is_visible()
+        page.wait_for_selector("text=Everything you need to work with data confidently")
+        signin_text = page.locator("body").inner_text().lower()
+        for forbidden in ("kubernetes", "push-down entra rbac", "data-platform"):
+            assert forbidden not in signin_text, f"Found unexpected technical term '{forbidden}' on Sign-In page"
+
+        # Sign in as Portal Administrator via SSO button
+        page.get_by_role("button", name="Sign in with Single Sign-On").click()
+        page.wait_for_selector("text=Find the right report or metric definition.")
+        assert page.locator(".bg-canvas").is_visible()
+        page.wait_for_selector("text=Everything you need to work with data confidently")
+        home_text = page.locator("body").inner_text().lower()
+        for forbidden in ("kubernetes", "push-down entra rbac", "data-platform"):
+            assert forbidden not in home_text, f"Found unexpected technical term '{forbidden}' on Home page"
+
+        # Inspect a linked dataset definition in native <dialog>
+        page.locator("button.table-pill", has_text="Budget Variance").first.click()
+        page.wait_for_selector("dialog[open] >> text=actual_amount_usd")
+        assert page.locator("dialog[open]").inner_text().find("actual_amount_usd") >= 0
+        page.get_by_role("button", name="Close table preview").click()
+
+        # Activate Role Preview Simulator and preview HR view
+        page.get_by_role("button", name="Simulate access").click()
+        page.locator(".simulator-bar").get_by_role("button", name="HR", exact=True).click()
+        page.wait_for_selector("text=Workforce Headcount & Attrition")
+
+        # Verify Dashboards tab shows HR workspace only by default, and discoverable toggle shows Finance
+        page.locator(".portal-nav button", has_text="Dashboards").click()
+        page.wait_for_selector("text=People & Culture (Confidential HR)")
+        page.get_by_label("Include other teams' workspaces to request access").check()
+        page.wait_for_selector("text=Finance & Treasury Analytics")
+
+        # Reset back to full role view
+        page.get_by_role("button", name="Reset view", exact=True).click()
+        page.wait_for_selector("text=Platform FinOps & Reliability")
+
+        # Navigate to Search and search "ltv"
+        page.locator(".portal-nav button", has_text="Search").click()
+        search_input = page.get_by_label("Unified search query")
+        search_input.fill("ltv")
+        page.locator("form.search-box button[type='submit']").click()
+        page.wait_for_selector("text=Customer LTV & Cohort Retention")
+        page.wait_for_selector("text=Customer LTV")
+
+        # Navigate to Guided Helper
+        page.locator(".portal-nav button", has_text="Guided Helper").click()
+        page.locator("#assistant-question").fill("operating margin budget variance")
+        page.get_by_role("button", name="Find matching resources").click()
+        page.wait_for_selector("text=Operating Margin & Budget Variance")
+
+        # Toggle French locale and back to English
+        page.get_by_role("button", name="Toggle language").click()
+        page.wait_for_selector("text=Où trouver une information ?")
+        page.get_by_role("button", name="Toggle language").click()
+
+        # Open Stewardship & Insights (Analytics + Catalog Manager)
+        page.locator(".portal-nav button", has_text="Stewardship").click()
+        page.wait_for_selector("text=Adoption, handoffs & search coverage")
+        page.get_by_role("button", name="Queue Databricks sync").click()
+        page.wait_for_selector("text=Queued util-")
+
+        page.get_by_role("button", name="Catalog & access manager").click()
+        page.wait_for_selector("text=Registered Power BI dashboards")
+
+        browser.close()
+
+    assert page_errors == [], f"Uncaught page errors: {page_errors}"
+    assert console_errors == [], f"Console errors: {console_errors}"

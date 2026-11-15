@@ -1,0 +1,1289 @@
+"""Backend unit and integration tests for auth, DuckDB RBAC, services, middleware, and SPA guards."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import csv
+import hashlib
+import hmac
+import io
+import json
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import duckdb
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jose import JWTError, jwk, jwt
+
+from src import auth, config, db, main
+from src.services import analytics, assistant, dd_client, pbi_sync
+
+
+# ---------------------------------------------------------------------------
+# Authentication, production mock-auth gate, Graph overage, and simulator
+# ---------------------------------------------------------------------------
+
+
+def test_mock_auth_strictly_disabled_in_production(client, monkeypatch):
+    """Mock auth endpoints and ``mock-*`` tokens must be rejected when ENVIRONMENT=production."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    assert config.is_mock_auth_enabled() is False
+
+    cfg = client.get("/api/v1/auth/config")
+    assert cfg.status_code == 200
+    assert cfg.json() == {
+        "environment": "production",
+        "mock_auth_enabled": False,
+        "oidc_enabled": False,
+        "authenticated": False,
+    }
+
+    personas = client.get("/api/v1/auth/personas")
+    assert personas.status_code == 404
+
+    login = client.post("/api/v1/auth/mock-login", json={"persona": "admin"})
+    assert login.status_code == 403
+
+    # Before Entra ID is configured, mock-admin Bearer token fails with 500; with Entra configured, fails with 401
+    monkeypatch.delenv("TENANT_ID", raising=False)
+    monkeypatch.delenv("CLIENT_ID", raising=False)
+    assert (
+        client.get("/api/v1/portal/bootstrap", headers={"Authorization": "Bearer mock-admin"}).status_code
+        == 500
+    )
+
+    monkeypatch.setenv("TENANT_ID", "t1")
+    monkeypatch.setenv("CLIENT_ID", "c1")
+    monkeypatch.setenv("CLIENT_SECRET", "s1")
+    assert client.get("/api/v1/auth/config").json()["oidc_enabled"] is True
+    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": []}))
+    boot = client.get("/api/v1/portal/bootstrap", headers={"Authorization": "Bearer mock-admin"})
+    assert boot.status_code == 401
+
+
+def test_mock_login_cookie_auth_and_logout(client):
+    """``mock-login`` sets HttpOnly session + CSRF cookies accepted by ``/me`` and cleared by ``/logout``."""
+    unknown = client.post("/api/v1/auth/mock-login", json={"persona": "nonexistent"})
+    assert unknown.status_code == 404
+
+    login = client.post("/api/v1/auth/mock-login", json={"persona": "finance"})
+    assert login.status_code == 200
+    body = login.json()
+    assert body["access_token"] == "mock-finance"
+    assert body["user"]["department"] == "Finance"
+    assert "dd_portal_session" in client.cookies
+    assert "dd_csrf_token" in client.cookies
+
+    all_set_cookies = [v for k, v in login.headers.multi_items() if k.lower() == "set-cookie"]
+    session_cookies = [v for v in all_set_cookies if "dd_portal_session=" in v]
+    csrf_cookies = [v for v in all_set_cookies if "dd_csrf_token=" in v]
+    assert len(session_cookies) == 1
+    assert len(csrf_cookies) == 1
+    cookie_attr = session_cookies[0].lower()
+    assert "httponly" in cookie_attr
+    assert "samesite=lax" in cookie_attr
+    assert "path=/" in cookie_attr
+    assert "max-age=3600" in cookie_attr
+    assert "httponly" not in csrf_cookies[0].lower()
+    assert "samesite=lax" in csrf_cookies[0].lower()
+
+    me = client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["email"] == "chloe.ouellet@acme.com"
+
+    logout = client.post("/api/v1/auth/logout")
+    assert logout.status_code == 200
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_infer_department_mapping():
+    """Verify department inference order and default ``General`` fallback."""
+    assert auth._infer_department(["finance_group", "all_employees"]) == "Finance"
+    assert auth._infer_department(["sales_group"]) == "Sales"
+    assert auth._infer_department(["hr_group"]) == "HR"
+    assert auth._infer_department(["research_group"]) == "Research"
+    assert auth._infer_department(["it_group"]) == "IT"
+    assert auth._infer_department(["executive_group"]) == "Executive"
+    assert auth._infer_department(["admin_group"]) == "Data Stewardship"
+    assert auth._infer_department(["all_employees"]) == "General"
+    assert auth._infer_department([]) == "General"
+
+
+def test_require_admin_ignores_simulation_header(client):
+    """Admin routes evaluate real groups even if ``X-Simulate-Groups`` is sent by an admin."""
+    headers = {
+        "Authorization": "Bearer mock-admin",
+        "X-Simulate-Groups": "hr_group",
+    }
+    # Portal endpoints reflect simulated HR view
+    boot = client.get("/api/v1/portal/bootstrap", headers=headers)
+    assert boot.status_code == 200
+    assert boot.json()["user"]["is_simulating"] is True
+    assert boot.json()["user"]["effective_groups"] == ["hr_group"]
+
+    # Admin endpoint still authorizes based on real admin_group
+    an = client.get("/api/v1/admin/analytics", headers=headers)
+    assert an.status_code == 200
+
+
+def test_entra_jwt_validation_and_graph_overage(monkeypatch):
+    """Test RS256 JWT decode, OBO Graph overage with pagination, and HTTP 503 without negative caching."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
+    monkeypatch.setenv("TENANT_ID", "tenant-abc")
+    monkeypatch.setenv("CLIENT_ID", "client-xyz")
+    monkeypatch.setenv("CLIENT_SECRET", "secret-xyz")
+    monkeypatch.setattr(auth, "_graph_groups_cache", {})
+
+    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": []}))
+
+    def fake_decode_invalid(*args, **kwargs):
+        raise JWTError("bad signature")
+
+    monkeypatch.setattr(auth.jwt, "decode", fake_decode_invalid)
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token("eyJ.bad.jwt"))
+
+    # Valid token with group overage (_claim_names.groups) triggers OBO + paginated Graph lookup
+    monkeypatch.setattr(
+        auth.jwt,
+        "decode",
+        lambda *args, **kwargs: {
+            "oid": "oid-overage-1",
+            "preferred_username": "alex@acme.com",
+            "name": "Alex",
+            "groups": [],
+            "_claim_names": {"groups": "src1"},
+        },
+    )
+
+    obo_calls = 0
+    graph_calls = 0
+
+    class FakeGraphClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None, data=None):
+            nonlocal obo_calls, graph_calls
+            req = httpx.Request("POST", url)
+            if url.endswith("/oauth2/v2.0/token"):
+                obo_calls += 1
+                assert data["grant_type"] == "urn:ietf:params:oauth:grant-type:jwt-bearer"
+                assert data["client_id"] == "client-xyz"
+                assert data["client_secret"] == "secret-xyz"
+                assert data["assertion"] == "eyJ.good.jwt"
+                assert data["requested_token_use"] == "on_behalf_of"
+                return httpx.Response(200, json={"access_token": "graph-obo-tok"}, request=req)
+
+            graph_calls += 1
+            assert headers == {"Authorization": "Bearer graph-obo-tok"}
+            assert json == {"securityEnabledOnly": True}
+            if url == "https://graph.microsoft.com/v1.0/me/getMemberObjects":
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": ["finance_group"],
+                        "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/getMemberObjects?$skiptoken=page2",
+                    },
+                    request=req,
+                )
+            assert url.endswith("$skiptoken=page2")
+            return httpx.Response(200, json={"value": ["all_employees"]}, request=req)
+
+    monkeypatch.setattr(auth.httpx, "AsyncClient", FakeGraphClient)
+    user1 = asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    assert user1.oid == "oid-overage-1"
+    assert user1.groups == ["finance_group", "all_employees"]
+    assert user1.department == "Finance"
+    assert obo_calls == 1
+    assert graph_calls == 2
+
+    # Second call uses 1-hour cache without hitting OBO or Graph again
+    user2 = asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    assert user2.groups == ["finance_group", "all_employees"]
+    assert obo_calls == 1
+    assert graph_calls == 2
+
+    # Graph failure for a fresh OID raises 503 and is NEVER cached as []
+    monkeypatch.setattr(auth, "_graph_groups_cache", {})
+
+    class FailingGraphClient(FakeGraphClient):
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("graph unreachable")
+
+    monkeypatch.setattr(auth.httpx, "AsyncClient", FailingGraphClient)
+    with pytest.raises(auth.HTTPException) as exc_info:
+        asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    assert exc_info.value.status_code == 503
+    assert "oid-overage-1" not in auth._graph_groups_cache
+
+    # Recovery works immediately on the next request
+    monkeypatch.setattr(auth.httpx, "AsyncClient", FakeGraphClient)
+    recovered = asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    assert recovered.groups == ["finance_group", "all_employees"]
+
+
+def _generate_rsa_pem_and_jwk(kid: str = "test-kid-1") -> tuple[bytes, bytes, dict]:
+    """Generate an ephemeral 2048-bit RSA keypair and corresponding RS256 JWK."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    pub_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    jwk_dict = jwk.construct(pub_pem, algorithm="RS256").to_dict()
+    jwk_dict.update({"kid": kid, "use": "sig", "alg": "RS256"})
+    return priv_pem, pub_pem, jwk_dict
+
+
+def _b64url(data: bytes) -> str:
+    """Encode raw bytes as unpadded base64url for crafted JWT headers/payloads."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def test_real_rs256_jwt_validation_and_rejection(monkeypatch):
+    """Exercise real ``python-jose`` RS256 decoding against JWKS (valid, bad sig, exp, iss, aud, alg confusion)."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
+    monkeypatch.setenv("TENANT_ID", "tenant-real")
+    monkeypatch.setenv("CLIENT_ID", "client-real")
+    monkeypatch.setenv("API_AUDIENCE", "api://dataportal-real")
+
+    priv_pem, pub_pem, jwk_dict = _generate_rsa_pem_and_jwk("kid-primary")
+    other_priv_pem, _, _ = _generate_rsa_pem_and_jwk("kid-other")
+    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": [jwk_dict]}))
+
+    now = int(time.time())
+    valid_claims = {
+        "oid": "oid-real-123",
+        "preferred_username": "maya.patel@acme.com",
+        "name": "Maya Patel",
+        "groups": ["sales_group", "all_employees"],
+        "aud": "api://dataportal-real",
+        "iss": "https://login.microsoftonline.com/tenant-real/v2.0",
+        "iat": now - 60,
+        "nbf": now - 60,
+        "exp": now + 600,
+    }
+
+    # 1. Valid RS256-signed token passes real jose verification
+    valid_token = jwt.encode(valid_claims, priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
+    user = asyncio.run(auth.validate_token(valid_token))
+    assert user.oid == "oid-real-123"
+    assert user.email == "maya.patel@acme.com"
+    assert user.department == "Sales"
+    assert user.groups == ["sales_group", "all_employees"]
+
+    # 2. Wrong RSA private key signature is rejected
+    bad_sig_token = jwt.encode(valid_claims, other_priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token(bad_sig_token))
+
+    # 3. Expired token is rejected
+    expired_claims = {**valid_claims, "exp": now - 120}
+    expired_token = jwt.encode(expired_claims, priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token(expired_token))
+
+    # 4. Wrong issuer is rejected
+    wrong_iss_claims = {**valid_claims, "iss": "https://login.microsoftonline.com/evil-tenant/v2.0"}
+    wrong_iss_token = jwt.encode(wrong_iss_claims, priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token(wrong_iss_token))
+
+    # 5. Wrong audience is rejected
+    wrong_aud_claims = {**valid_claims, "aud": "api://different-app"}
+    wrong_aud_token = jwt.encode(wrong_aud_claims, priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token(wrong_aud_token))
+
+    # 6. Algorithm confusion (HS256 signed with public PEM) is rejected
+    hs256_header = _b64url(json.dumps({"alg": "HS256", "kid": "kid-primary", "typ": "JWT"}).encode("utf-8"))
+    hs256_payload = _b64url(json.dumps(valid_claims).encode("utf-8"))
+    signing_input = f"{hs256_header}.{hs256_payload}".encode("ascii")
+    hs256_sig = _b64url(hmac.new(pub_pem, signing_input, hashlib.sha256).digest())
+    hs256_token = f"{hs256_header}.{hs256_payload}.{hs256_sig}"
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token(hs256_token))
+
+    # 7. Unsigned alg=none token is rejected
+    alg_none_header = _b64url(json.dumps({"alg": "none", "typ": "JWT"}).encode("utf-8"))
+    alg_none_payload = _b64url(json.dumps(valid_claims).encode("utf-8"))
+    alg_none_token = f"{alg_none_header}.{alg_none_payload}."
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token(alg_none_token))
+
+
+# ---------------------------------------------------------------------------
+# DuckDB SQL push-down RBAC, cascade deletes, ACL inheritance, and approvals
+# ---------------------------------------------------------------------------
+
+
+def test_empty_groups_only_matches_select_all_users(client):
+    """Empty group list uses ``__no_group_match__`` sentinel and returns only ``SELECT_ALL_USERS`` assets."""
+    workspaces = db.list_authorized_workspaces([], include_discoverable=False)
+    dashboards = db.list_authorized_dashboards([], include_discoverable=False)
+
+    assert {w["workspace_id"] for w in workspaces} == {"ws-enterprise-kpis"}
+    assert {d["dashboard_id"] for d in dashboards} == {
+        "db-company-okr",
+        "db-data-catalog-adoption",
+    }
+
+
+def test_resolve_access_request_grants_view_or_rejects(client):
+    """Approving with ``grant_group`` inserts a ``VIEW`` grant; rejecting does not."""
+    req = db.create_access_request(
+        user_oid="mock-oid-sales",
+        user_email="lucas.moreau@acme.com",
+        user_name="Lucas Moreau",
+        asset_type="workspace",
+        asset_id="ws-rnd-telemetry",
+        justification="Review feature adoption metrics.",
+    )
+    assert db.resolve_access_request("req-does-not-exist", "approved", "admin@acme.com", "sales_group") is None
+
+    approved = db.resolve_access_request(req["request_id"], "approved", "admin@acme.com", "sales_group")
+    assert approved is not None
+    assert approved["status"] == "approved"
+
+    conn = db.get_connection()
+    perm = conn.execute(
+        "SELECT privilege FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-rnd-telemetry' AND principal='sales_group'"
+    ).fetchone()
+    assert perm == ("VIEW",)
+
+    # Rejecting a second request leaves permissions untouched
+    req2 = db.create_access_request(
+        user_oid="mock-oid-sales",
+        user_email="lucas.moreau@acme.com",
+        user_name="Lucas Moreau",
+        asset_type="workspace",
+        asset_id="ws-people-culture",
+        justification="Checking HR salaries.",
+    )
+    rejected = db.resolve_access_request(req2["request_id"], "rejected", "admin@acme.com", "sales_group")
+    assert rejected is not None
+    assert rejected["status"] == "rejected"
+    hr_perm = conn.execute(
+        "SELECT 1 FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-people-culture' AND principal='sales_group'"
+    ).fetchone()
+    assert hr_perm is None
+
+
+def test_upsert_dashboard_parent_acl_inheritance_and_delete_workspace_cascade(client):
+    """Dashboards without explicit groups inherit parent workspace ACLs; deleting workspace cascades."""
+    ws = db.upsert_workspace(
+        {
+            "name": "Legal & Compliance",
+            "description": "Regulatory reporting workspace.",
+            "domain": "Legal",
+            "steward_email": "legal@acme.com",
+            "workspace_url": "https://app.powerbi.com/groups/legal-01",
+            "is_discoverable": False,
+            "groups": ["executive_group", "finance_group"],
+        }
+    )
+    ws_id = ws["workspace_id"]
+
+    # Missing parent workspace raises ValueError
+    with pytest.raises(ValueError, match="does not exist"):
+        db.upsert_dashboard(
+            {
+                "workspace_id": "ws-missing",
+                "name": "Orphan",
+                "description": "Invalid",
+                "embed_or_deep_url": "https://app.powerbi.com/groups/x",
+                "domain": "Legal",
+                "steward_email": "legal@acme.com",
+            }
+        )
+
+    # Empty groups inherits parent workspace ACLs
+    dash = db.upsert_dashboard(
+        {
+            "workspace_id": ws_id,
+            "name": "Compliance Audit",
+            "description": "Quarterly compliance readiness.",
+            "embed_or_deep_url": "https://app.powerbi.com/groups/legal-01/reports/r1",
+            "domain": "Legal",
+            "steward_email": "legal@acme.com",
+            "groups": [],
+        }
+    )
+    db_id = dash["dashboard_id"]
+    assert set(dash["required_groups"]) == {"executive_group", "finance_group"}
+
+    # Cascade delete removes workspace, child dashboard, and all ACLs
+    assert db.delete_workspace(ws_id) is True
+    assert db.delete_workspace(ws_id) is False
+
+    conn = db.get_connection()
+    assert conn.execute("SELECT 1 FROM user_data.portal_workspaces WHERE workspace_id = ?", [ws_id]).fetchone() is None
+    assert conn.execute("SELECT 1 FROM user_data.portal_dashboards WHERE dashboard_id = ?", [db_id]).fetchone() is None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_data.portal_permissions WHERE asset_id IN (?, ?)",
+            [ws_id, db_id],
+        ).fetchone()[0]
+        == 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# Services: assistant, analytics, dd_client, and pbi_sync
+# ---------------------------------------------------------------------------
+
+
+def test_assistant_intents_rbac_and_optional_llm(client, monkeypatch):
+    """Guided assistant respects RBAC, synonym expansion, intent branches, and optional LLM fallback."""
+    # Finance asking about "salary" must NOT see restricted HR compensation tables/dashboards
+    fin_hr = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="table_definition",
+            question="Where is salary compensation data?",
+            effective_groups=["finance_group", "all_employees"],
+        )
+    )
+    assert not any(t["full_name"] == "main.hr.compensation_bands" for t in fin_hr["tables"])
+    assert not any(d["dashboard_id"] == "db-compensation-equity" and d["has_access"] for d in fin_hr["dashboards"])
+
+    # access_help intent surfaces discoverable restricted HR dashboard with steward guidance
+    acc_help = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="access_help",
+            question="workforce headcount attrition",
+            effective_groups=["finance_group", "all_employees"],
+        )
+    )
+    assert acc_help["recommended_action"] == "Request workspace access"
+    assert "sophie.tremblay@acme.com" in acc_help["summary"]
+
+    # Optional LLM enrichment succeeds on 200 and falls back cleanly on error
+    monkeypatch.setenv("ASSISTANT_LLM_ENDPOINT", "https://llm.internal/v1/summarize")
+    monkeypatch.setenv("ASSISTANT_LLM_API_KEY", "secret-key")
+
+    class GoodLLMClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            assert headers == {"Authorization": "Bearer secret-key"}
+            assert "candidate_dashboards" in json
+            return httpx.Response(200, json={"summary": "LLM curated recommendation."})
+
+    monkeypatch.setattr(assistant.httpx, "AsyncClient", GoodLLMClient)
+    llm_ok = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="kpi_dashboard",
+            question="budget variance",
+            effective_groups=["finance_group", "all_employees"],
+            domain="Finance",
+        )
+    )
+    assert llm_ok["used_llm"] is True
+    assert llm_ok["summary"] == "LLM curated recommendation."
+
+    class BrokenLLMClient(GoodLLMClient):
+        async def post(self, *args, **kwargs):
+            raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(assistant.httpx, "AsyncClient", BrokenLLMClient)
+    llm_fallback = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="kpi_dashboard",
+            question="budget variance",
+            effective_groups=["finance_group", "all_employees"],
+            domain="Finance",
+        )
+    )
+    assert llm_fallback["used_llm"] is False
+    assert "Operating Margin & Budget Variance" in llm_fallback["summary"]
+
+
+def test_analytics_events_insights_outbox_and_csv(client):
+    """Verify event recording, utilization aggregation, outbox enqueueing, and CSV serialization."""
+    ev_id = analytics.record_event(
+        user_oid="mock-oid-finance",
+        user_email="chloe.ouellet@acme.com",
+        department="Finance",
+        user_groups=["finance_group"],
+        event_type="search",
+        query_text="unmapped_metric_xyz",
+        results_count=0,
+    )
+    assert ev_id
+
+    insights = analytics.get_utilization_insights(days=30)
+    assert insights["window_days"] == 30
+    assert insights["summary"]["dau"] >= 1
+    assert insights["summary"]["total_events"] >= 1
+    assert any(z["query"] == "unmapped_metric_xyz" for z in insights["zero_result_queries"])
+
+    queued = analytics.enqueue_databricks_utilization_sync("admin@acme.com")
+    assert queued["status"] == "pending"
+    assert queued["pending_queue_depth"] >= 1
+    assert queued["target_table"].endswith("portal_utilization_events")
+
+    csv_text = analytics.export_events_csv(days=30)
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    assert rows[0] == [
+        "event_id",
+        "user_oid",
+        "user_email",
+        "department",
+        "event_type",
+        "asset_type",
+        "asset_id",
+        "query_text",
+        "results_count",
+        "timestamp",
+    ]
+    assert any(r[0] == ev_id for r in rows[1:])
+
+
+def test_dd_client_fallback_chain_and_simulation_bypass(client, tmp_path, monkeypatch):
+    """Verify ``dd-api`` HTTP path, simulation bypass, shared ``dict.duckdb`` RO path, and demo fallback."""
+    # 1. Column-level search in local demo UC tables
+    col_matches = asyncio.run(
+        dd_client.search_tables("actual_amount_usd", ["finance_group"])
+    )
+    assert any(t["full_name"] == "main.finance.budget_variance" for t in col_matches)
+
+    # Malformed table name returns None
+    assert asyncio.run(dd_client.get_table_detail("invalid_table", ["admin_group"])) is None
+
+    # 2. Shared companion dict.duckdb read-only fallback
+    shared_db = tmp_path / "shared_dict.duckdb"
+    sconn = duckdb.connect(str(shared_db))
+    sconn.execute(
+        """
+        CREATE TABLE tables_metadata (
+            full_name VARCHAR, catalog_name VARCHAR, schema_name VARCHAR,
+            table_name VARCHAR, comment VARCHAR, table_type VARCHAR, updated_at VARCHAR
+        )
+        """
+    )
+    sconn.execute("CREATE TABLE permissions_cache (table_full_name VARCHAR, principal VARCHAR)")
+    sconn.execute(
+        "INSERT INTO tables_metadata VALUES ('main.shared.revenue_daily', 'main', 'shared', 'revenue_daily', 'Shared UC table', 'TABLE', '2026-11-01')"
+    )
+    sconn.execute("INSERT INTO permissions_cache VALUES ('main.shared.revenue_daily', 'finance_group')")
+    sconn.close()
+
+    monkeypatch.setenv("DUCKDB_CATALOG_PATH", str(shared_db))
+    monkeypatch.setenv("DD_API_URL", "")
+    shared_tables = asyncio.run(dd_client.list_authorized_tables(["finance_group"]))
+    assert [t["full_name"] for t in shared_tables] == ["main.shared.revenue_daily"]
+    assert asyncio.run(dd_client.list_authorized_tables(["hr_group"])) == []
+
+    # 3. DD_API_URL active: used when not simulating, bypassed when is_simulating=True
+    monkeypatch.setenv("DD_API_URL", "http://dd-api.internal:8080")
+    api_calls = 0
+
+    class FakeDDClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            nonlocal api_calls
+            api_calls += 1
+            if url.endswith("/api/v1/tables"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": "main.remote.api_table",
+                            "catalog_name": "main",
+                            "schema_name": "remote",
+                            "table_name": "api_table",
+                        }
+                    ],
+                )
+            return httpx.Response(404)
+
+    monkeypatch.setattr(dd_client.httpx, "AsyncClient", FakeDDClient)
+    remote = asyncio.run(
+        dd_client.list_authorized_tables(["finance_group"], bearer_token="tok", is_simulating=False)
+    )
+    assert api_calls == 1
+    assert remote[0]["full_name"] == "main.remote.api_table"
+
+    # When is_simulating=True, dd-api MUST be bypassed in favor of local push-down query
+    sim_tables = asyncio.run(
+        dd_client.list_authorized_tables(["finance_group"], bearer_token="tok", is_simulating=True)
+    )
+    assert api_calls == 1
+    assert [t["full_name"] for t in sim_tables] == ["main.shared.revenue_daily"]
+
+
+def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypatch):
+    """Live Power BI sync updates remote fields while preserving curated metadata & ACLs."""
+    monkeypatch.setenv("PBI_TENANT_ID", "pbi-tenant")
+    monkeypatch.setenv("PBI_CLIENT_ID", "pbi-client")
+    monkeypatch.setenv("PBI_CLIENT_SECRET", "pbi-secret")
+
+    existing_ws_guid = "8c1f2e10-4b2a-491d-9c01-111111111102"
+    existing_rpt_guid = "9f01a001-1111-4000-8000-000000000003"
+    new_ws_guid = "aaaaaaaa-1111-2222-3333-444444444444"
+    new_rpt_guid = "bbbbbbbb-1111-2222-3333-444444444444"
+
+    class FakePbiClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None):
+            return httpx.Response(
+                200,
+                json={"access_token": "pbi-access-token"},
+                request=httpx.Request("POST", url),
+            )
+
+        async def get(self, url, headers=None):
+            req = httpx.Request("GET", url)
+            if url.endswith("/groups"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": [
+                            {"id": existing_ws_guid, "name": "Finance & Treasury (Renamed by PBI)"},
+                            {"id": new_ws_guid, "name": "Newly Imported PBI Workspace"},
+                        ]
+                    },
+                    request=req,
+                )
+            if url.endswith(f"/groups/{existing_ws_guid}/reports"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": [
+                            {
+                                "id": existing_rpt_guid,
+                                "name": "Operating Margin & Variance (PBI)",
+                                "webUrl": "https://app.powerbi.com/groups/fin/reports/updated",
+                            }
+                        ]
+                    },
+                    request=req,
+                )
+            if url.endswith(f"/groups/{new_ws_guid}/reports"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": [
+                            {
+                                "id": new_rpt_guid,
+                                "name": "Imported PBI Report",
+                            }
+                        ]
+                    },
+                    request=req,
+                )
+            return httpx.Response(404, request=req)
+
+    monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", FakePbiClient)
+    res = asyncio.run(pbi_sync.run_powerbi_sync("nicolas.leclerc@acme.com"))
+    assert res["sync_mode"] == "live_powerbi_rest_api"
+    assert res["workspaces_checked"] == 2
+    assert res["dashboards_updated"] == 2
+
+    # Curated fields on ws-finance-treasury & db-budget-variance remain intact
+    admin_db = {
+        d["dashboard_id"]: d
+        for d in db.list_authorized_dashboards(["admin_group"], include_discoverable=True)
+    }
+    bv = admin_db["db-budget-variance"]
+    assert bv["name"] == "Operating Margin & Variance (PBI)"
+    assert bv["steward_email"] == "chloe.ouellet@acme.com"
+    assert bv["domain"] == "Finance"
+    assert bv["is_featured"] is True
+    assert "main.finance.budget_variance" in bv["linked_tables"]
+    assert set(bv["required_groups"]) == {"finance_group", "executive_group", "admin_group"}
+
+    # Newly discovered workspace defaults to admin_group only
+    new_ws_id = f"ws-{new_ws_guid[:8]}"
+    fin_ws = {w["workspace_id"] for w in db.list_authorized_workspaces(["finance_group"], include_discoverable=False)}
+    adm_ws = {w["workspace_id"] for w in db.list_authorized_workspaces(["admin_group"], include_discoverable=False)}
+    assert new_ws_id not in fin_ws
+    assert new_ws_id in adm_ws
+
+    # Failing PBI API falls back to curated reconciliation
+    class BrokenPbiClient(FakePbiClient):
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("Power BI unreachable")
+
+    monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", BrokenPbiClient)
+    fallback = asyncio.run(pbi_sync.run_powerbi_sync("nicolas.leclerc@acme.com"))
+    assert fallback["sync_mode"] == "curated_hybrid_reconciliation"
+
+
+# ---------------------------------------------------------------------------
+# FastAPI security headers, health probes, SPA fallback & traversal guard
+# ---------------------------------------------------------------------------
+
+
+def test_security_headers_and_health_probes(client, monkeypatch):
+    """Verify baseline security headers (CSP, Permissions-Policy, dynamic HSTS) and generic 503 readiness."""
+    live = client.get("/health/live")
+    assert live.status_code == 200
+    assert live.json() == {"status": "alive"}
+    assert live.headers["x-content-type-options"] == "nosniff"
+    assert live.headers["x-frame-options"] == "DENY"
+    assert live.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert live.headers["x-xss-protection"] == "0"
+    csp = live.headers["content-security-policy"]
+    assert "default-src 'self'" in csp
+    assert "script-src 'self'" in csp
+    assert "object-src 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert live.headers["permissions-policy"] == "geolocation=(), microphone=(), camera=()"
+    assert "strict-transport-security" not in live.headers
+
+    ready = client.get("/health/ready")
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ready"}
+
+    # Dynamic HSTS evaluation when ENVIRONMENT switches to production at runtime
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    prod_resp = client.get("/health/live")
+    assert prod_resp.headers["strict-transport-security"] == "max-age=31536000; includeSubDomains"
+
+    # Readiness failure logs internally and returns generic detail without leaking internals
+    from src.routers import health as health_router
+
+    monkeypatch.setattr(
+        health_router,
+        "get_connection",
+        lambda: (_ for _ in ()).throw(RuntimeError("/secret/internal/dict.duckdb permission denied")),
+    )
+    unready = client.get("/health/ready")
+    assert unready.status_code == 503
+    assert unready.json() == {"detail": "Service not ready"}
+    assert "duckdb" not in unready.text.lower()
+
+
+def test_spa_fallback_path_traversal_and_api_404(client):
+    """Unknown ``/api``/``/health`` routes return JSON 404; traversal never exposes source files."""
+    for unknown_route in ("/api", "/api/v1/does-not-exist", "/health", "/health/unknown"):
+        res = client.get(unknown_route)
+        assert res.status_code == 404
+        assert res.json() == {"detail": "Not found"}
+
+    css = client.get("/colors_and_type.css")
+    assert css.status_code == 200
+    assert "text/css" in css.headers["content-type"]
+
+    # Path traversal attempts must not return repository Python files
+    for bad_path in ("/../src/config.py", "/..%2Fsrc%2Fconfig.py", "/../../.env.example"):
+        resp = client.get(bad_path)
+        assert "is_mock_auth_enabled" not in resp.text
+        assert "ENABLE_MOCK_AUTH" not in resp.text
+
+
+# ---------------------------------------------------------------------------
+# Security hardening regressions (#42 / #30)
+# ---------------------------------------------------------------------------
+
+
+def test_cors_policy_rejects_arbitrary_origins_and_never_pairs_wildcard_with_credentials(client):
+    """Verify CORS allows configured dev origins, rejects evil origins, and avoids ``*`` + credentials."""
+    from fastapi.middleware.cors import CORSMiddleware
+
+    cors_layer = next(m for m in main.app.user_middleware if m.cls is CORSMiddleware)
+    allow_origins = cors_layer.kwargs["allow_origins"]
+    allow_credentials = cors_layer.kwargs["allow_credentials"]
+    assert "*" not in allow_origins
+    assert not (allow_credentials and "*" in allow_origins)
+    assert "X-CSRF-Token" in cors_layer.kwargs["allow_headers"]
+
+    evil = client.options(
+        "/api/v1/auth/config",
+        headers={"Origin": "https://evil.attacker.example", "Access-Control-Request-Method": "GET"},
+    )
+    assert "access-control-allow-origin" not in evil.headers
+
+    allowed = client.options(
+        "/api/v1/auth/config",
+        headers={"Origin": "http://localhost:8000", "Access-Control-Request-Method": "GET"},
+    )
+    assert allowed.headers.get("access-control-allow-origin") == "http://localhost:8000"
+    assert allowed.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_cookie_csrf_enforcement_and_bearer_exemption(client, monkeypatch):
+    """Cookie-authenticated mutations enforce ``X-CSRF-Token``, while Bearer callers remain exempt."""
+    login = client.post("/api/v1/auth/mock-login", json={"persona": "finance"})
+    assert login.status_code == 200
+    csrf_tok = client.cookies.get("dd_csrf_token")
+    assert csrf_tok
+
+    # GET via cookie requires no CSRF header
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+    # Cookie-authenticated POST without X-CSRF-Token is blocked with 403
+    no_csrf = client.post(
+        "/api/v1/portal/preferences",
+        json={"asset_type": "dashboard", "asset_id": "db-budget-variance", "pref_type": "pin"},
+    )
+    assert no_csrf.status_code == 403
+
+    # Mismatched X-CSRF-Token is blocked with 403
+    bad_csrf = client.post(
+        "/api/v1/portal/preferences",
+        headers={"X-CSRF-Token": "wrong-token"},
+        json={"asset_type": "dashboard", "asset_id": "db-budget-variance", "pref_type": "pin"},
+    )
+    assert bad_csrf.status_code == 403
+
+    # Matching X-CSRF-Token succeeds
+    ok_csrf = client.post(
+        "/api/v1/portal/preferences",
+        headers={"X-CSRF-Token": csrf_tok},
+        json={"asset_type": "dashboard", "asset_id": "db-budget-variance", "pref_type": "pin"},
+    )
+    assert ok_csrf.status_code == 200
+
+    # Explicit Authorization: Bearer header remains exempt from CSRF even if cookies are absent
+    client.cookies.clear()
+    bearer_del = client.delete(
+        "/api/v1/portal/preferences?asset_type=dashboard&asset_id=db-budget-variance&pref_type=pin",
+        headers={"Authorization": "Bearer mock-finance"},
+    )
+    assert bearer_del.status_code == 200
+
+    # Production flag sets Secure attribute on session cookies
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    from fastapi.responses import JSONResponse
+    from src.routers.auth_router import _issue_session_cookies
+
+    probe_resp = JSONResponse({"ok": True})
+    _issue_session_cookies(probe_resp, "tok-prod", max_age=1800)
+    prod_cookies = [v.lower() for v in probe_resp.headers.getlist("set-cookie")]
+    assert len(prod_cookies) == 2
+    assert all("secure" in c and "samesite=lax" in c and "max-age=1800" in c for c in prod_cookies)
+
+
+def test_entra_oidc_bff_login_and_callback_flow(client, monkeypatch):
+    """Verify OIDC ``/login`` PKCE+state cookie generation and ``/callback`` verification & cookie issuance."""
+    from urllib.parse import parse_qs, urlparse
+
+    # Missing Entra creds -> 503
+    assert client.get("/api/v1/auth/login", follow_redirects=False).status_code == 503
+
+    monkeypatch.setenv("TENANT_ID", "tenant-oidc")
+    monkeypatch.setenv("CLIENT_ID", "client-oidc")
+    monkeypatch.setenv("CLIENT_SECRET", "secret-oidc")
+    monkeypatch.setenv("REDIRECT_URI", "https://portal.example/api/v1/auth/callback")
+    monkeypatch.setenv("API_AUDIENCE", "api://dataportal-oidc")
+
+    login_resp = client.get("/api/v1/auth/login", follow_redirects=False)
+    assert login_resp.status_code == 302
+    loc = login_resp.headers["location"]
+    parsed_loc = urlparse(loc)
+    assert parsed_loc.netloc == "login.microsoftonline.com"
+    assert "/tenant-oidc/oauth2/v2.0/authorize" in parsed_loc.path
+    qs = parse_qs(parsed_loc.query)
+    assert qs["code_challenge_method"] == ["S256"]
+    assert qs["code_challenge"][0]
+    state = qs["state"][0]
+    nonce = qs["nonce"][0]
+
+    state_cookies = [
+        v for k, v in login_resp.headers.multi_items() if k.lower() == "set-cookie" and "dd_oidc_state=" in v
+    ]
+    assert len(state_cookies) == 1
+    assert "httponly" in state_cookies[0].lower()
+
+    # Error/missing/tampered state rejection on callback
+    assert client.get("/api/v1/auth/callback?error=access_denied").status_code == 401
+    assert client.get("/api/v1/auth/callback?code=abc").status_code == 400
+    assert client.get(f"/api/v1/auth/callback?code=abc&state=wrong").status_code == 400
+
+    # Valid callback exchanges code with PKCE verifier, validates RS256 ID/access tokens, and sets cookies
+    priv_pem, _, jwk_dict = _generate_rsa_pem_and_jwk("kid-oidc")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
+    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": [jwk_dict]}))
+
+    now = int(time.time())
+    id_tok = jwt.encode(
+        {
+            "oid": "oid-oidc-user",
+            "preferred_username": "oidc.user@acme.com",
+            "name": "OIDC User",
+            "groups": ["finance_group"],
+            "aud": "client-oidc",
+            "iss": "https://login.microsoftonline.com/tenant-oidc/v2.0",
+            "nonce": nonce,
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        priv_pem,
+        algorithm="RS256",
+        headers={"kid": "kid-oidc"},
+    )
+    acc_tok = jwt.encode(
+        {
+            "oid": "oid-oidc-user",
+            "preferred_username": "oidc.user@acme.com",
+            "name": "OIDC User",
+            "groups": ["finance_group"],
+            "aud": "api://dataportal-oidc",
+            "iss": "https://login.microsoftonline.com/tenant-oidc/v2.0",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        priv_pem,
+        algorithm="RS256",
+        headers={"kid": "kid-oidc"},
+    )
+
+    from src.routers import auth_router
+
+    captured_form: dict = {}
+
+    class FakeOidcClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None):
+            captured_form.update(data or {})
+            return httpx.Response(
+                200,
+                json={"id_token": id_tok, "access_token": acc_tok, "expires_in": 1800},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(auth_router.httpx, "AsyncClient", FakeOidcClient)
+    cb = client.get(f"/api/v1/auth/callback?code=auth-code-123&state={state}", follow_redirects=False)
+    assert cb.status_code == 302
+    assert cb.headers["location"] == "/"
+    assert captured_form["grant_type"] == "authorization_code"
+    assert captured_form["code"] == "auth-code-123"
+    assert len(captured_form["code_verifier"]) >= 43
+
+    issued = [v.lower() for k, v in cb.headers.multi_items() if k.lower() == "set-cookie"]
+    assert any("dd_portal_session=" in c and "httponly" in c and "secure" in c for c in issued)
+    assert any("dd_csrf_token=" in c and "secure" in c for c in issued)
+    sess_val = next(c.value for c in cb.cookies.jar if c.name == "dd_portal_session")
+    client.cookies.set("dd_portal_session", sess_val)
+    me = client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["oid"] == "oid-oidc-user"
+
+
+def test_jwks_kid_rotation_refresh_and_empty_subject_rejection(monkeypatch):
+    """Unseen ``kid`` triggers forced JWKS refresh; empty ``oid``/``sub`` claims are rejected."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
+    monkeypatch.setenv("TENANT_ID", "tenant-rot")
+    monkeypatch.setenv("CLIENT_ID", "api://rot")
+    monkeypatch.setenv("API_AUDIENCE", "api://rot")
+
+    old_priv, _, old_jwk = _generate_rsa_pem_and_jwk("kid-old")
+    new_priv, _, new_jwk = _generate_rsa_pem_and_jwk("kid-new")
+
+    refresh_calls: list[bool] = []
+
+    async def fake_get_jwks(tenant_id: str, force_refresh: bool = False) -> dict:
+        refresh_calls.append(force_refresh)
+        return {"keys": [new_jwk]} if force_refresh else {"keys": [old_jwk]}
+
+    monkeypatch.setattr(auth, "_get_jwks", fake_get_jwks)
+
+    now = int(time.time())
+    rotated_token = jwt.encode(
+        {
+            "oid": "oid-rot-1",
+            "preferred_username": "rot@acme.com",
+            "groups": ["sales_group"],
+            "aud": "api://rot",
+            "iss": "https://login.microsoftonline.com/tenant-rot/v2.0",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        new_priv,
+        algorithm="RS256",
+        headers={"kid": "kid-new"},
+    )
+    user = asyncio.run(auth.validate_token(rotated_token))
+    assert user.oid == "oid-rot-1"
+    assert refresh_calls == [False, True]
+
+    # Empty oid and sub must be rejected even with a valid signature
+    no_sub_token = jwt.encode(
+        {
+            "oid": "   ",
+            "sub": "",
+            "preferred_username": "ghost@acme.com",
+            "groups": ["sales_group"],
+            "aud": "api://rot",
+            "iss": "https://login.microsoftonline.com/tenant-rot/v2.0",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        old_priv,
+        algorithm="RS256",
+        headers={"kid": "kid-old"},
+    )
+    with pytest.raises(ValueError, match="missing required subject claim"):
+        asyncio.run(auth.validate_token(no_sub_token))
+
+
+def test_csv_formula_injection_sanitization(client):
+    """Spreadsheet formula prefixes (raw or whitespace-padded) are escaped with ``'`` in CSV exports."""
+    payloads = [
+        "=cmd|'/C calc'!A0",
+        "+SUM(1,2)",
+        "-1+1",
+        "@SUM(1,1)",
+        "\t=2+2",
+        "  =HYPERLINK(\"http://evil\")",
+    ]
+    for q in payloads:
+        analytics.record_event(
+            user_oid="mock-oid-finance",
+            user_email="chloe.ouellet@acme.com",
+            department="Finance",
+            user_groups=["finance_group"],
+            event_type="search",
+            query_text=q,
+            results_count=0,
+        )
+
+    csv_resp = client.get(
+        "/api/v1/admin/analytics/export.csv",
+        headers={"Authorization": "Bearer mock-admin"},
+    )
+    assert csv_resp.status_code == 200
+    rows = list(csv.reader(io.StringIO(csv_resp.text)))
+    exported_queries = {row[7] for row in rows[1:]}
+    for q in payloads:
+        assert f"'{q}" in exported_queries
+        assert q not in exported_queries
+
+
+def test_url_scheme_validation_in_catalog_and_pbi_sync(client, monkeypatch):
+    """Reject non-HTTP(S) URLs on admin catalog writes and fall back safely in PBI sync."""
+    admin_headers = {"Authorization": "Bearer mock-admin"}
+    for bad_url in ("javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "vbscript:msgbox", "ftp://files/x"):
+        ws_bad = client.post(
+            "/api/v1/admin/workspaces",
+            headers=admin_headers,
+            json={
+                "name": "Unsafe Workspace",
+                "description": "Reject bad URL scheme",
+                "domain": "Enterprise",
+                "steward_email": "admin@acme.com",
+                "workspace_url": bad_url,
+                "groups": ["admin_group"],
+            },
+        )
+        assert ws_bad.status_code == 422
+
+        db_bad = client.post(
+            "/api/v1/admin/dashboards",
+            headers=admin_headers,
+            json={
+                "workspace_id": "ws-enterprise-kpis",
+                "name": "Unsafe Dashboard",
+                "description": "Reject bad URL scheme",
+                "embed_or_deep_url": bad_url,
+                "domain": "Enterprise",
+                "steward_email": "admin@acme.com",
+                "groups": ["admin_group"],
+            },
+        )
+        assert db_bad.status_code == 422
+
+    # PBI sync replaces unsafe webUrl with trusted https://app.powerbi.com/... fallback
+    assert pbi_sync._safe_pbi_url("javascript:alert(1)", "https://app.powerbi.com/safe") == "https://app.powerbi.com/safe"
+    assert pbi_sync._safe_pbi_url("https://app.powerbi.com/groups/g1/reports/r1", "https://app.powerbi.com/safe") == "https://app.powerbi.com/groups/g1/reports/r1"
+
+
+def test_dd_client_identifier_validation_and_escaping(client, monkeypatch):
+    """Reject unsafe Unity Catalog table segments with 400 and URL-encode valid segments."""
+    fin_headers = {"Authorization": "Bearer mock-finance"}
+    for bad_segment in ("budget%3Fevil=1", "budget;drop"):
+        resp = client.get(f"/api/v1/portal/tables/main/finance/{bad_segment}", headers=fin_headers)
+        assert resp.status_code == 400
+    assert dd_client.is_valid_table_segment("budget..variance") is False
+    assert dd_client.is_valid_table_segment("budget_variance") is True
+
+    monkeypatch.setenv("DD_API_URL", "http://dd-api.internal:8080")
+    monkeypatch.setenv("DD_APP_URL", "https://dd.internal")
+    requested_urls: list[str] = []
+
+    class EscapingDDClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            requested_urls.append(url)
+            return httpx.Response(
+                200,
+                json={"full_name": "main.fin-ops.kpi-1", "columns": []},
+                request=httpx.Request("GET", url),
+            )
+
+    monkeypatch.setattr(dd_client.httpx, "AsyncClient", EscapingDDClient)
+    detail = asyncio.run(
+        dd_client.get_table_detail("main.fin-ops.kpi-1", ["finance_group"], bearer_token="tok", is_simulating=False)
+    )
+    assert detail is not None
+    assert requested_urls == ["http://dd-api.internal:8080/api/v1/tables/main/fin-ops/kpi-1"]
+    assert detail["dd_app_link"] == "https://dd.internal/?table=main.fin-ops.kpi-1"
+
+
+def test_preferences_events_assistant_guards_and_dynamic_announcements(client, monkeypatch):
+    """Verify asset_id existence/RBAC checks, LLM response guards, and dynamic announcement groups."""
+    fin_headers = {"Authorization": "Bearer mock-finance"}
+    admin_headers = {"Authorization": "Bearer mock-admin"}
+
+    # Hidden non-discoverable workspace & nonexistent table rejected with 404 on /preferences and /events
+    for asset_type, asset_id in [("workspace", "ws-platform-finops"), ("table", "main.hr.compensation_bands")]:
+        pref = client.post(
+            "/api/v1/portal/preferences",
+            headers=fin_headers,
+            json={"asset_type": asset_type, "asset_id": asset_id, "pref_type": "pin"},
+        )
+        assert pref.status_code == 404
+
+        ev = client.post(
+            "/api/v1/portal/events",
+            headers=fin_headers,
+            json={"event_type": "workspace_open", "asset_type": asset_type, "asset_id": asset_id},
+        )
+        assert ev.status_code == 404
+
+    # Dictionary handoff app event remains valid
+    dd_ev = client.post(
+        "/api/v1/portal/events",
+        headers=fin_headers,
+        json={"event_type": "dictionary_handoff", "asset_type": "app", "asset_id": "datadictionary"},
+    )
+    assert dd_ev.status_code == 200
+
+    # Assistant domain max_length=100 enforced
+    long_domain = client.post(
+        "/api/v1/portal/assistant",
+        headers=fin_headers,
+        json={"intent": "kpi_dashboard", "domain": "x" * 101, "question": "Where is budget variance?"},
+    )
+    assert long_domain.status_code == 422
+
+    # Assistant LLM non-dict / non-string responses fall back safely; long strings capped at 2000 chars
+    monkeypatch.setenv("ASSISTANT_LLM_ENDPOINT", "https://llm.internal/summarize")
+    responses_iter = iter([["not-a-dict"], {"summary": 12345}, {"summary": "A" * 2500}])
+
+    class GuardedLLMClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(200, json=next(responses_iter), request=httpx.Request("POST", "https://llm.internal/summarize"))
+
+    monkeypatch.setattr(assistant.httpx, "AsyncClient", GuardedLLMClient)
+    for expected_used in (False, False):
+        res = asyncio.run(
+            assistant.answer_where_to_find(
+                intent="kpi_dashboard",
+                question="budget variance",
+                effective_groups=["finance_group"],
+                domain="Finance",
+            )
+        )
+        assert res["used_llm"] is expected_used
+
+    capped = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="kpi_dashboard",
+            question="budget variance",
+            effective_groups=["finance_group"],
+            domain="Finance",
+        )
+    )
+    assert capped["used_llm"] is True
+    assert len(capped["summary"]) == 2000
+
+    # Dynamic groups in GET /api/v1/admin/announcements (custom group beyond original 8)
+    ws_custom = client.post(
+        "/api/v1/admin/workspaces",
+        headers=admin_headers,
+        json={
+            "name": "Legal Compliance Hub",
+            "description": "Legal regulatory reporting.",
+            "domain": "Legal",
+            "steward_email": "legal@acme.com",
+            "workspace_url": "https://app.powerbi.com/groups/legal-01",
+            "groups": ["legal_compliance_group"],
+        },
+    )
+    assert ws_custom.status_code == 201
+    ann = client.post(
+        "/api/v1/admin/announcements",
+        headers=admin_headers,
+        json={
+            "title": "Legal Retention Notice",
+            "body": "Updated retention policy for Q4.",
+            "category": "notice",
+            "target_groups": ["legal_compliance_group"],
+        },
+    )
+    assert ann.status_code == 201
+    ann_id = ann.json()["announcement_id"]
+    listed = client.get("/api/v1/admin/announcements", headers=admin_headers)
+    assert listed.status_code == 200
+    assert any(a["announcement_id"] == ann_id for a in listed.json())

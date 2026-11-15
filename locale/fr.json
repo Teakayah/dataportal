@@ -1,0 +1,108 @@
+{
+  "app": {
+    "title": "Data Portal",
+    "badge": "Accueil",
+    "companion": "Data Dictionary",
+    "tagline": "Votre porte d'entrée unique vers vos rapports et données de confiance."
+  },
+  "nav": {
+    "overview": "Accueil",
+    "workspaces": "Tableaux de bord",
+    "search": "Recherche",
+    "assistant": "Guide",
+    "dictionary": "Dictionnaire",
+    "admin": "Gouvernance"
+  },
+  "auth": {
+    "eyebrow": "§ Portail de rapports et de données",
+    "headline": "Votre porte d'entrée unique vers vos rapports et données de confiance.",
+    "subcopy": "Ouvrez les tableaux de bord Power BI de votre équipe, vérifiez le sens de chaque indicateur dans le Dictionnaire de données et trouvez les bons chiffres — personnalisé selon votre département.",
+    "sign_in_entra": "Connexion unique (SSO)",
+    "dev_personas": "Aperçu rapide par rôle métier",
+    "sign_out": "Déconnexion"
+  },
+  "overview": {
+    "eyebrow": "§ Portail de données d'entreprise",
+    "headline": "Trouvez le bon rapport ou la bonne définition.",
+    "lead": "Bienvenue sur Data Portal — votre espace central reliant les tableaux de bord Power BI aux définitions métier du Dictionnaire de données, personnalisé selon votre rôle.",
+    "shelf_title": "Mon étagère de référence",
+    "recent_title": "Ouverts récemment",
+    "featured_title": "Tableaux de bord en vedette",
+    "announcements_title": "Nouveautés et avis",
+    "open_dictionary": "Ouvrir Data Dictionary",
+    "open_assistant": "Besoin d'aide ? Ouvrir le guide",
+    "tables_granted": "jeux de données vérifiés"
+  },
+  "pillar": {
+    "section_eyebrow": "§ Comment fonctionne Data Portal",
+    "section_title": "Tout pour travailler avec vos données en toute confiance",
+    "1": {
+      "title": "Tableaux de bord en direct",
+      "desc": "Ouvrez les rapports Power BI officiels de votre département en un clic, déjà filtrés selon votre rôle avec la fréquence de mise à jour.",
+      "cta": "Explorer les rapports"
+    },
+    "2": {
+      "title": "Dictionnaire de données métier",
+      "desc": "Comprenez la définition exacte, les règles de calcul et la qualité de chaque indicateur avant de partager vos chiffres.",
+      "cta": "Parcourir les définitions"
+    },
+    "3": {
+      "title": "Orientation guidée et accès",
+      "desc": "Vous cherchez un indicateur précis ou souhaitez accéder à un autre espace ? Posez votre question en langage courant ou demandez l'accès.",
+      "cta": "Utiliser le guide"
+    }
+  },
+  "search": {
+    "placeholder": "Rechercher un tableau de bord, un espace ou un indicateur (ex. Customer LTV)...",
+    "submit": "Rechercher",
+    "all": "Toutes les ressources",
+    "pbi_only": "Tableaux de bord",
+    "tables_only": "Dictionnaire",
+    "empty_title": "Aucune ressource correspondante.",
+    "empty_body": "Essayez un terme plus court, incluez d'autres espaces pour demander l'accès ou utilisez le guide."
+  },
+  "workspaces": {
+    "title": "Espaces et tableaux de bord",
+    "show_discoverable": "Inclure les espaces des autres équipes pour demander l'accès",
+    "granted": "Disponible",
+    "restricted": "Accès sur demande",
+    "open_pbi": "Ouvrir dans Power BI",
+    "inspect_lineage": "Voir la définition",
+    "request_access": "Demander l'accès",
+    "pin": "Épingler",
+    "pinned": "Épinglé"
+  },
+  "assistant": {
+    "eyebrow": "§ Soutien guidé",
+    "title": "Où trouver une information ?",
+    "subtitle": "Choisissez votre besoin et décrivez votre question en langage courant. Nous vous orientons vers le bon tableau de bord Power BI, le jeu de données vérifié ou le responsable.",
+    "step_intent": "1. Que cherchez-vous ?",
+    "step_domain": "2. Domaine métier (facultatif)",
+    "step_question": "3. Décrivez votre indicateur, rapport ou question",
+    "ask_button": "Trouver les ressources",
+    "results_title": "Parcours recommandé"
+  },
+  "admin": {
+    "insights_tab": "Analyse d'utilisation",
+    "catalog_tab": "Catalogue et accès",
+    "requests_tab": "Demandes d'accès",
+    "sync_tab": "Synchro et export"
+  },
+  "a11y": {
+    "skip_to_main": "Aller au contenu principal",
+    "primary_nav": "Navigation principale",
+    "opens_new_tab": "s'ouvre dans un nouvel onglet",
+    "search_overview_label": "Rechercher un tableau de bord, un espace, un jeu de données ou un indicateur",
+    "search_scope": "Filtrer les résultats par type de ressource",
+    "filter_by_domain": "Filtrer par domaine métier",
+    "loading_portal": "Chargement de Data Portal...",
+    "reference_shelf": "Étagère de référence et accès rapides",
+    "recommended_path": "Ressources recommandées",
+    "intent_group": "Type de besoin",
+    "domain_group": "Filtre par domaine métier",
+    "catalog_tabs": "Sections de gestion du catalogue",
+    "role_preview": "Aperçu selon le rôle",
+    "search_results_none": "Aucune ressource correspondante trouvée.",
+    "searching": "Recherche en cours..."
+  }
+}

@@ -1,0 +1,499 @@
+"""Entra ID JWT authentication, development mock personas, and admin access simulator."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Optional
+
+import httpx
+from fastapi import Header, HTTPException, Request, status
+from jose import JWTError, jwt
+
+from src.config import (
+    get_admin_groups,
+    get_api_audience,
+    get_client_id,
+    get_client_secret,
+    get_editor_groups,
+    get_tenant_id,
+    is_mock_auth_enabled,
+)
+from src.models import MockPersona, UserProfile
+
+logger = logging.getLogger(__name__)
+
+# Cache Entra ID JWKS and Graph group overage lookups for 1 hour to minimize external calls.
+_JWKS_TTL = 3600.0
+_JWKS_REFRESH_MIN_INTERVAL = 30.0
+_jwks_cache: dict = {}
+_jwks_fetched_at: float = 0.0
+_jwks_last_forced_refresh: float = 0.0
+_jwks_lock = asyncio.Lock()
+_graph_groups_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+MOCK_PERSONAS: dict[str, dict] = {
+    "finance": {
+        "id": "finance",
+        "label": "Finance Analyst",
+        "name": "Chloé Ouellet",
+        "email": "chloe.ouellet@acme.com",
+        "department": "Finance",
+        "groups": ["finance_group", "all_employees"],
+        "description": "Finance & Treasury workspaces, Executive KPIs, and verified financial datasets.",
+    },
+    "sales": {
+        "id": "sales",
+        "label": "Commercial Ops",
+        "name": "Lucas Moreau",
+        "email": "lucas.moreau@acme.com",
+        "department": "Sales",
+        "groups": ["sales_group", "all_employees"],
+        "description": "Commercial & Revenue dashboards, customer retention, and order analytics.",
+    },
+    "hr": {
+        "id": "hr",
+        "label": "People Partner",
+        "name": "Sophie Tremblay",
+        "email": "sophie.tremblay@acme.com",
+        "department": "HR",
+        "groups": ["hr_group", "all_employees"],
+        "description": "Confidential People & Culture dashboards, headcount, and compensation insights.",
+    },
+    "research": {
+        "id": "research",
+        "label": "R&D Scientist",
+        "name": "Marc-Antoine Gagnon",
+        "email": "ma.gagnon@acme.com",
+        "department": "Research",
+        "groups": ["research_group", "all_employees"],
+        "description": "R&D product experimentation scorecards and feature adoption analytics.",
+    },
+    "it": {
+        "id": "it",
+        "label": "Technology Operations",
+        "name": "Karim Benali",
+        "email": "karim.benali@acme.com",
+        "department": "IT",
+        "groups": ["it_group", "all_employees"],
+        "description": "Technology operations, reliability dashboards, and cloud cost reporting.",
+    },
+    "executive": {
+        "id": "executive",
+        "label": "Executive Leadership",
+        "name": "Nadia Lavoie",
+        "email": "nadia.lavoie@acme.com",
+        "department": "Executive",
+        "groups": ["executive_group", "finance_group", "sales_group", "all_employees"],
+        "description": "Executive, Finance, and Commercial cross-domain view across company KPIs.",
+    },
+    "admin": {
+        "id": "admin",
+        "label": "Portal Administrator",
+        "name": "Nicolas Leclerc",
+        "email": "nicolas.leclerc@acme.com",
+        "department": "Data Stewardship",
+        "groups": [
+            "admin_group",
+            "it_group",
+            "finance_group",
+            "sales_group",
+            "hr_group",
+            "research_group",
+            "executive_group",
+            "all_employees",
+        ],
+        "description": "Full access across company dashboards, business definitions, and stewardship tools.",
+    },
+}
+
+
+@dataclass
+class AuthenticatedUser:
+    """Resolved caller identity, Entra group memberships, and optional simulated group view."""
+
+    oid: str
+    email: str
+    name: str
+    department: str
+    groups: list[str] = field(default_factory=list)
+    simulated_groups: Optional[list[str]] = None
+    raw_token: Optional[str] = None
+
+    @property
+    def is_admin(self) -> bool:
+        """Return True when the user's real (non-simulated) groups intersect ``ADMIN_GROUPS``."""
+        return not get_admin_groups().isdisjoint(self.groups)
+
+    @property
+    def is_editor(self) -> bool:
+        """Return True when the user is an admin or their real groups intersect ``EDITOR_GROUPS``."""
+        return self.is_admin or not get_editor_groups().isdisjoint(self.groups)
+
+    @property
+    def effective_groups(self) -> list[str]:
+        """Return ``simulated_groups`` when admin simulation is active, otherwise real ``groups``."""
+        if self.simulated_groups is not None:
+            return self.simulated_groups
+        return self.groups
+
+    @property
+    def is_simulating(self) -> bool:
+        """Return True when an administrator has supplied ``X-Simulate-Groups``."""
+        return self.simulated_groups is not None
+
+    def to_profile(self) -> UserProfile:
+        """Convert this authenticated user context into a public :class:`UserProfile` schema."""
+        return UserProfile(
+            oid=self.oid,
+            email=self.email,
+            name=self.name,
+            department=self.department,
+            groups=self.groups,
+            effective_groups=self.effective_groups,
+            simulated_groups=self.simulated_groups,
+            is_admin=self.is_admin,
+            is_editor=self.is_editor,
+            is_simulating=self.is_simulating,
+        )
+
+
+def list_mock_personas() -> list[MockPersona]:
+    """Return all configured development mock personas with computed admin flags."""
+    admin_groups = get_admin_groups()
+    return [
+        MockPersona(
+            id=p["id"],
+            label=p["label"],
+            name=p["name"],
+            email=p["email"],
+            department=p["department"],
+            groups=p["groups"],
+            is_admin=not admin_groups.isdisjoint(p["groups"]),
+            description=p["description"],
+        )
+        for p in MOCK_PERSONAS.values()
+    ]
+
+
+async def _get_jwks(tenant_id: str, force_refresh: bool = False) -> dict:
+    """Fetch and cache the Entra ID v2.0 JSON Web Key Set (JWKS) for ``tenant_id``.
+
+    When ``force_refresh`` is True (e.g., on an unseen ``kid``), refreshes the cache
+    at most once every ``_JWKS_REFRESH_MIN_INTERVAL`` seconds under ``_jwks_lock``.
+
+    Raises:
+        httpx.HTTPStatusError: If Microsoft's JWKS discovery endpoint returns an error.
+    """
+    global _jwks_cache, _jwks_fetched_at, _jwks_last_forced_refresh
+    async with _jwks_lock:
+        now = time.monotonic()
+        if not force_refresh and _jwks_cache and (now - _jwks_fetched_at) < _JWKS_TTL:
+            return _jwks_cache
+        if force_refresh and _jwks_cache and (now - _jwks_last_forced_refresh) < _JWKS_REFRESH_MIN_INTERVAL:
+            return _jwks_cache
+        jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(jwks_url)
+            resp.raise_for_status()
+            _jwks_cache = resp.json()
+            _jwks_fetched_at = now
+            if force_refresh:
+                _jwks_last_forced_refresh = now
+        return _jwks_cache
+
+
+async def _fetch_groups_graph(access_token: str, user_oid: str) -> list[str]:
+    """Resolve security group IDs via OAuth2 OBO + Microsoft Graph when JWT has group overage.
+
+    Exchanges the API bearer token for a Microsoft Graph token via On-Behalf-Of (OBO),
+    paginates through ``@odata.nextLink`` pages from ``/me/getMemberObjects``, and caches
+    successful results per ``user_oid`` for 1 hour. Transient or auth failures are never
+    cached and raise HTTP 503 instead of silently dropping user memberships.
+
+    Raises:
+        HTTPException: 503 if OBO configuration is missing or OBO/Graph calls fail.
+    """
+    now = time.monotonic()
+    cached = _graph_groups_cache.get(user_oid)
+    if cached and (now - cached[0]) < 3600.0:
+        return cached[1]
+
+    tenant_id = get_tenant_id()
+    client_id = get_client_id()
+    client_secret = get_client_secret()
+    if not tenant_id or not client_id or not client_secret:
+        logger.error("Graph group overage OBO credentials missing for OID %s", user_oid)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to resolve directory group memberships.",
+        )
+
+    groups: list[str] = []
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            obo_resp = await client.post(
+                f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+                data={
+                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "assertion": access_token,
+                    "scope": "https://graph.microsoft.com/GroupMember.Read.All",
+                    "requested_token_use": "on_behalf_of",
+                },
+            )
+            obo_resp.raise_for_status()
+            obo_payload = obo_resp.json()
+            graph_token = obo_payload.get("access_token") if isinstance(obo_payload, dict) else None
+            if not graph_token:
+                raise ValueError("OBO response missing access_token")
+
+            next_url: Optional[str] = "https://graph.microsoft.com/v1.0/me/getMemberObjects"
+            page_count = 0
+            while next_url and page_count < 20:
+                if not next_url.startswith("https://graph.microsoft.com/"):
+                    raise ValueError("Unexpected Graph pagination URL")
+                graph_resp = await client.post(
+                    next_url,
+                    headers={"Authorization": f"Bearer {graph_token}"},
+                    json={"securityEnabledOnly": True},
+                )
+                graph_resp.raise_for_status()
+                page_data = graph_resp.json()
+                groups.extend(page_data.get("value", []))
+                next_url = page_data.get("@odata.nextLink")
+                page_count += 1
+    except Exception as exc:
+        logger.warning("Graph API group overage OBO/fetch failed for OID %s: %s", user_oid, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to resolve directory group memberships.",
+        ) from exc
+
+    _graph_groups_cache[user_oid] = (now, groups)
+    return groups
+
+
+def _infer_department(groups: list[str]) -> str:
+    """Infer a display department label from security group memberships when no claim is present."""
+    mapping = [
+        ("finance_group", "Finance"),
+        ("sales_group", "Sales"),
+        ("hr_group", "HR"),
+        ("research_group", "Research"),
+        ("it_group", "IT"),
+        ("executive_group", "Executive"),
+        ("admin_group", "Data Stewardship"),
+    ]
+    gset = set(groups)
+    for key, dept in mapping:
+        if key in gset:
+            return dept
+    return "General"
+
+
+async def validate_token(
+    token: str,
+    *,
+    audience_override: Optional[str] = None,
+    expected_nonce: Optional[str] = None,
+) -> AuthenticatedUser:
+    """Validate a Bearer token (Entra ID RS256 JWT or development ``mock-<persona>``).
+
+    Args:
+        token: Raw token string extracted from Authorization header or session cookie.
+        audience_override: Optional expected ``aud`` claim override (used for OIDC ID token checks).
+        expected_nonce: Optional OIDC ``nonce`` claim to verify when validating an ID token.
+
+    Returns:
+        An :class:`AuthenticatedUser` populated with identity claims and security groups.
+
+    Raises:
+        ValueError: If a mock persona is unknown or the Entra ID JWT fails signature,
+            audience, or issuer validation.
+        HTTPException: 500 if Entra ID mode is active without ``TENANT_ID`` and
+            ``CLIENT_ID``/``API_AUDIENCE`` configured.
+    """
+    # Security invariant: mock-* tokens are accepted ONLY when is_mock_auth_enabled() is True
+    # (ENVIRONMENT=development AND ENABLE_MOCK_AUTH=true).
+    if is_mock_auth_enabled() and token.startswith("mock-"):
+        persona_key = token[5:].strip().lower()
+        persona = MOCK_PERSONAS.get(persona_key)
+        if not persona:
+            # Allow custom dynamic mock-group syntax for unit tests? No, reject unknown personas cleanly
+            raise ValueError(f"Unknown mock persona: {persona_key}")
+        return AuthenticatedUser(
+            oid=f"mock-oid-{persona['id']}",
+            email=persona["email"],
+            name=persona["name"],
+            department=persona["department"],
+            groups=list(persona["groups"]),
+            raw_token=token,
+        )
+
+    tenant_id = get_tenant_id()
+    audience = audience_override or get_api_audience()
+    if not tenant_id or not audience:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Authentication service misconfigured: TENANT_ID and CLIENT_ID/API_AUDIENCE are required.",
+        )
+
+    jwks = await _get_jwks(tenant_id)
+    try:
+        unverified_header = jwt.get_unverified_header(token)
+    except JWTError:
+        unverified_header = {}
+    kid = unverified_header.get("kid") if isinstance(unverified_header, dict) else None
+    keys = jwks.get("keys", []) if isinstance(jwks, dict) else []
+    if kid and not any(isinstance(k, dict) and k.get("kid") == kid for k in keys):
+        try:
+            jwks = await _get_jwks(tenant_id, force_refresh=True)
+        except TypeError:
+            # Keep compatibility with unit-test stubs accepting only (tenant_id).
+            jwks = await _get_jwks(tenant_id)
+
+    issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
+    try:
+        claims = jwt.decode(
+            token,
+            jwks,
+            algorithms=["RS256"],
+            audience=audience,
+            issuer=issuer,
+        )
+    except JWTError as exc:
+        raise ValueError("Invalid or expired Entra ID token") from exc
+
+    if expected_nonce is not None:
+        token_nonce = claims.get("nonce")
+        if not isinstance(token_nonce, str) or not hmac.compare_digest(token_nonce, expected_nonce):
+            raise ValueError("Invalid OIDC token nonce")
+
+    oid = str(claims.get("oid") or claims.get("sub") or "").strip()
+    if not oid:
+        raise ValueError("Entra ID token missing required subject claim (oid/sub)")
+    email = claims.get("preferred_username") or claims.get("email") or claims.get("upn", "")
+    name = claims.get("name") or email or "Authenticated User"
+    groups: list[str] = list(claims.get("groups", []))
+    # Entra ID omits the `groups` array and sets `_claim_names.groups` when a user belongs to >200 groups.
+    if not groups and "groups" in claims.get("_claim_names", {}):
+        groups = await _fetch_groups_graph(token, oid)
+
+    return AuthenticatedUser(
+        oid=oid,
+        email=email,
+        name=name,
+        department=_infer_department(groups),
+        groups=groups,
+        raw_token=token,
+    )
+
+
+async def try_get_optional_user(
+    request: Request,
+    authorization: Optional[str] = None,
+) -> Optional[AuthenticatedUser]:
+    """Resolve the current user if a valid Bearer token or session cookie is present, else ``None``."""
+    token: Optional[str] = None
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    elif request.cookies.get("dd_portal_session"):
+        token = request.cookies.get("dd_portal_session")
+    if not token:
+        return None
+    try:
+        return await validate_token(token)
+    except (ValueError, HTTPException):
+        return None
+
+
+async def get_current_user(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_simulate_groups: Optional[str] = Header(default=None),
+) -> AuthenticatedUser:
+    """FastAPI dependency resolving the authenticated user, CSRF guard, and simulator groups.
+
+    Reads the token from ``Authorization: Bearer <token>`` first, falling back to the
+    ``dd_portal_session`` HttpOnly cookie. Cookie-authenticated mutating requests
+    (POST/PUT/PATCH/DELETE) require a matching ``X-CSRF-Token`` header and ``dd_csrf_token``
+    cookie. If ``X-Simulate-Groups`` is provided, enforces that the caller is a real
+    administrator before attaching ``simulated_groups``.
+
+    Raises:
+        HTTPException: 401 if missing/invalid token; 403 if CSRF fails or a non-admin
+            sends ``X-Simulate-Groups``.
+    """
+    token: Optional[str] = None
+    used_cookie = False
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    elif request.cookies.get("dd_portal_session"):
+        token = request.cookies.get("dd_portal_session")
+        used_cookie = True
+
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if used_cookie and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+        csrf_cookie = request.cookies.get("dd_csrf_token", "")
+        csrf_header = request.headers.get("x-csrf-token", "")
+        if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing or invalid CSRF token.",
+            )
+
+    try:
+        user = await validate_token(token)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    # Security invariant: only real administrators may override effective_groups via X-Simulate-Groups.
+    sim_raw = x_simulate_groups
+    if sim_raw is not None:
+        if not user.is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only administrators can simulate Entra group memberships.",
+            )
+        sim_groups = [g.strip() for g in sim_raw.split(",") if g.strip()]
+        user.simulated_groups = sim_groups
+
+    return user
+
+
+async def require_admin(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> AuthenticatedUser:
+    """FastAPI dependency requiring an authenticated administrator.
+
+    Explicitly clears ``x_simulate_groups`` so admin endpoints evaluate the caller's
+    real group memberships and are never simulated down or bypassed.
+
+    Raises:
+        HTTPException: 401 if unauthenticated; 403 if the user is not in ``ADMIN_GROUPS``.
+    """
+    user = await get_current_user(request=request, authorization=authorization, x_simulate_groups=None)
+    if not user.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required for this operation.",
+        )
+    return user

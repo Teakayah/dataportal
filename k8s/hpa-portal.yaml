@@ -1,0 +1,32 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: dd-portal-hpa
+  namespace: data-dictionary
+  labels:
+    app.kubernetes.io/name: data-portal
+    app.kubernetes.io/component: autoscaler
+    app.kubernetes.io/part-of: data-dictionary
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: dd-portal
+  # Capped at 1 replica while portal operational state uses embedded DuckDB
+  # (exclusive OS file lock on the dd-data PVC). Increase only after migrating
+  # portal state to a multi-writer database (e.g., PostgreSQL).
+  minReplicas: 1
+  maxReplicas: 1
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80

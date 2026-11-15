@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    name: Backend Syntax & Tests (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Python bytecode compilation check
+        run: python -m compileall -q src tests
+
+      - name: Run backend unit, API, auth, security, and config tests
+        run: >
+          pytest -v
+          --ignore=tests/test_accessibility_and_i18n.py
+          --ignore=tests/test_ui_e2e.py
+          --ignore=tests/test_performance.py
+
+  frontend-e2e-a11y:
+    name: Frontend Build, Accessibility & UI E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend bundle and check JS syntax
+        run: |
+          node scripts/build_frontend.mjs
+          node --check frontend/dist/assets/app.js
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run WCAG accessibility, i18n, and Playwright UI E2E suites
+        run: pytest -v tests/test_accessibility_and_i18n.py tests/test_ui_e2e.py
+
+  performance-tests:
+    name: Performance & Concurrency Regressions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend bundle
+        run: node scripts/build_frontend.mjs
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run performance regression suite
+        run: pytest -v -m performance tests/test_performance.py
+
+  docs-and-i18n-checks:
+    name: Locale Key Parity & Docs Link Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify en.json and fr.json key parity
+        run: |
+          python - <<'EOF'
+          import json
+          from pathlib import Path
+
+          def flatten_keys(obj, prefix=""):
+              keys = set()
+              for k, v in obj.items():
+                  full = f"{prefix}.{k}" if prefix else k
+                  if isinstance(v, dict):
+                      keys |= flatten_keys(v, full)
+                  else:
+                      keys.add(full)
+              return keys
+
+          en = flatten_keys(json.loads(Path("locale/en.json").read_text(encoding="utf-8")))
+          fr = flatten_keys(json.loads(Path("locale/fr.json").read_text(encoding="utf-8")))
+          assert en == fr, f"Locale mismatch: en-only={en - fr}, fr-only={fr - en}"
+          print(f"Locale parity OK: {len(en)} keys matched between en.json and fr.json")
+          EOF
+
+      - name: Verify relative markdown links across documentation
+        run: |
+          python - <<'EOF'
+          import re
+          from pathlib import Path
+
+          md_files = sorted(
+              [Path("README.md"), Path("ARCHITECTURE.md"), *Path("docs").rglob("*.md")]
+          )
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          broken = []
+          for md in md_files:
+              text = md.read_text(encoding="utf-8")
+              for match in link_re.finditer(text):
+                  target = match.group(1).strip().split()[0]
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  rel = target.split("#", 1)[0]
+                  if not rel:
+                      continue
+                  resolved = (md.parent / rel).resolve()
+                  if not resolved.exists():
+                      broken.append(f"{md}: {target}")
+          assert not broken, f"Broken relative markdown links: {broken}"
+          print(f"Docs link integrity OK across {len(md_files)} markdown files")
+          EOF
+
+  security-and-manifests:
+    name: Security Scan, K8s Manifests & Container Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install security & YAML validation tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyYAML bandit pip-audit
+
+      - name: Audit production dependencies (pip-audit)
+        run: pip-audit -r requirements.txt
+
+      - name: Run static security analysis (bandit)
+        run: bandit -r src -ll -q
+
+      - name: Validate Kubernetes YAML syntax and security invariants
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          import yaml
+
+          files = sorted(Path("k8s").glob("*.yaml"))
+          assert files, "No k8s/*.yaml manifests found"
+          for path in files:
+              docs = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+              assert docs and all(isinstance(d, dict) for d in docs), f"Invalid YAML in {path}"
+              for doc in docs:
+                  assert "apiVersion" in doc and "kind" in doc, f"Missing apiVersion/kind in {path}"
+                  assert doc["metadata"]["namespace"] == "data-dictionary", f"Unexpected namespace in {path}"
+
+          dep = yaml.safe_load(Path("k8s/deployment-portal.yaml").read_text(encoding="utf-8"))
+          assert dep["spec"]["replicas"] == 1
+          assert dep["spec"]["strategy"]["type"] == "Recreate"
+          container = dep["spec"]["template"]["spec"]["containers"][0]
+          assert "envFrom" not in container, "envFrom must not be used on dd-portal"
+
+          hpa = yaml.safe_load(Path("k8s/hpa-portal.yaml").read_text(encoding="utf-8"))
+          assert hpa["spec"]["minReplicas"] == 1 and hpa["spec"]["maxReplicas"] == 1
+
+          ingresses = list(yaml.safe_load_all(Path("k8s/ingress-portal.yaml").read_text(encoding="utf-8")))
+          assert len(ingresses) == 2
+          print(f"Validated {len(files)} Kubernetes manifest files cleanly")
+          EOF
+
+      - name: Validate Kubernetes schemas with kubeconform
+        uses: docker://ghcr.io/yannh/kubeconform:v0.6.7-alpine
+        with:
+          args: -strict -summary k8s/
+
+      - name: Build container image and verify no dev/test packages in runtime
+        run: |
+          docker build -t data-portal:ci-test .
+          docker run --rm --entrypoint python data-portal:ci-test -c "import importlib.util; assert importlib.util.find_spec('pytest') is None; assert importlib.util.find_spec('playwright') is None; print('Runtime image clean')"

@@ -1,0 +1,413 @@
+"""User-facing portal endpoints (bootstrap, workspaces, dashboards, unified search, assistant, shelf, access requests)."""
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+
+from src.auth import AuthenticatedUser, get_current_user
+from src.config import get_dd_app_url
+from src.db import (
+    create_access_request,
+    delete_preference,
+    get_user_preferences,
+    is_portal_asset_visible,
+    list_access_requests,
+    list_all_known_groups,
+    list_announcements_for_groups,
+    list_authorized_dashboards,
+    list_authorized_workspaces,
+    upsert_preference,
+)
+from src.models import (
+    AccessRequestCreate,
+    AccessRequestOut,
+    AssistantQueryRequest,
+    AssistantResponse,
+    BootstrapResponse,
+    DashboardOut,
+    DictionaryTableDetail,
+    EventRequest,
+    PreferenceRequest,
+    UnifiedSearchResponse,
+    WorkspaceOut,
+)
+from src.services.analytics import record_event
+from src.services.assistant import answer_where_to_find
+from src.services.dd_client import (
+    get_table_detail,
+    is_valid_table_segment,
+    list_authorized_tables,
+    search_tables,
+)
+
+router = APIRouter(prefix="/api/v1/portal", tags=["portal"])
+
+
+async def _ensure_asset_accessible(
+    asset_type: str,
+    asset_id: str,
+    user: AuthenticatedUser,
+) -> None:
+    """Verify ``asset_id`` exists and is authorized (or discoverable) for ``user``.
+
+    Raises:
+        HTTPException: 404 when the workspace, dashboard, or table does not exist or is hidden.
+    """
+    if asset_type in ("workspace", "dashboard"):
+        if not is_portal_asset_visible(
+            asset_type, asset_id, user.effective_groups, allow_discoverable=True
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Asset '{asset_type}:{asset_id}' not found or not accessible.",
+            )
+        return
+    if asset_type == "table":
+        detail = await get_table_detail(
+            asset_id,
+            user.effective_groups,
+            bearer_token=user.raw_token,
+            is_simulating=user.is_simulating,
+        )
+        if not detail:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Table '{asset_id}' not found or not accessible.",
+            )
+        return
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"Unsupported asset type '{asset_type}'.",
+    )
+
+
+@router.get("/bootstrap", response_model=BootstrapResponse)
+async def bootstrap(
+    include_discoverable: bool = Query(False),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Hydrate the SPA with authorized workspaces, dashboards, UC tables, notices, shelf, and stats.
+
+    Respects ``user.effective_groups`` (supporting admin group simulation) for all RBAC queries.
+    """
+    groups = user.effective_groups
+    pins, recents = get_user_preferences(user.oid)
+    pinned_ws = {p["asset_id"] for p in pins if p["asset_type"] == "workspace"}
+    pinned_db = {p["asset_id"] for p in pins if p["asset_type"] == "dashboard"}
+    pinned_tbl = {p["asset_id"] for p in pins if p["asset_type"] == "table"}
+
+    workspaces = list_authorized_workspaces(
+        groups, include_discoverable=include_discoverable, pinned_ids=pinned_ws
+    )
+    dashboards = list_authorized_dashboards(
+        groups, include_discoverable=include_discoverable, pinned_ids=pinned_db
+    )
+    tables = await list_authorized_tables(
+        groups,
+        bearer_token=user.raw_token,
+        is_simulating=user.is_simulating,
+        pinned_ids=pinned_tbl,
+    )
+    announcements = list_announcements_for_groups(groups)
+    my_requests = list_access_requests(user_oid=user.oid)
+
+    granted_ws = sum(1 for w in workspaces if w["has_access"])
+    granted_db = sum(1 for d in dashboards if d["has_access"])
+    last_synced = max(
+        (w["last_synced_at"] for w in workspaces if w.get("last_synced_at")),
+        default="03:00 UTC",
+    )
+
+    return BootstrapResponse(
+        user=user.to_profile(),
+        dd_app_url=get_dd_app_url(),
+        workspaces=workspaces,
+        dashboards=dashboards,
+        tables=tables,
+        announcements=announcements,
+        pinned_items=pins,
+        recent_items=recents,
+        my_access_requests=my_requests,
+        stats={
+            "granted_workspaces": granted_ws,
+            "granted_dashboards": granted_db,
+            "granted_tables": len(tables),
+            "last_synced": last_synced,
+        },
+        available_groups=list_all_known_groups() if user.is_admin else [],
+    )
+
+
+@router.get("/workspaces", response_model=list[WorkspaceOut])
+async def get_workspaces(
+    include_discoverable: bool = Query(False),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """List Power BI workspaces authorized for the caller's ``effective_groups``."""
+    pins, _ = get_user_preferences(user.oid)
+    pinned_ws = {p["asset_id"] for p in pins if p["asset_type"] == "workspace"}
+    return list_authorized_workspaces(
+        user.effective_groups,
+        include_discoverable=include_discoverable,
+        pinned_ids=pinned_ws,
+    )
+
+
+@router.get("/dashboards", response_model=list[DashboardOut])
+async def get_dashboards(
+    include_discoverable: bool = Query(False),
+    workspace_id: Optional[str] = Query(None),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """List Power BI dashboards/reports authorized for the caller, optionally filtered by workspace."""
+    pins, _ = get_user_preferences(user.oid)
+    pinned_db = {p["asset_id"] for p in pins if p["asset_type"] == "dashboard"}
+    return list_authorized_dashboards(
+        user.effective_groups,
+        include_discoverable=include_discoverable,
+        workspace_id=workspace_id,
+        pinned_ids=pinned_db,
+    )
+
+
+@router.get("/search", response_model=UnifiedSearchResponse)
+async def unified_search(
+    q: str = Query(..., min_length=1, max_length=200),
+    include_discoverable: bool = Query(False),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Search across authorized workspaces, dashboards, and Unity Catalog tables.
+
+    Logs a ``search`` telemetry event (including zero-result queries for gap analysis)
+    unless the caller is currently in admin group-simulation mode.
+    """
+    groups = user.effective_groups
+    pins, _ = get_user_preferences(user.oid)
+    pinned_ws = {p["asset_id"] for p in pins if p["asset_type"] == "workspace"}
+    pinned_db = {p["asset_id"] for p in pins if p["asset_type"] == "dashboard"}
+    pinned_tbl = {p["asset_id"] for p in pins if p["asset_type"] == "table"}
+
+    needle = q.strip().lower()
+    all_ws = list_authorized_workspaces(
+        groups, include_discoverable=include_discoverable, pinned_ids=pinned_ws
+    )
+    all_db = list_authorized_dashboards(
+        groups, include_discoverable=include_discoverable, pinned_ids=pinned_db
+    )
+
+    matched_ws = [
+        w
+        for w in all_ws
+        if needle in w["name"].lower()
+        or needle in w["description"].lower()
+        or needle in w["domain"].lower()
+    ]
+    matched_db = [
+        d
+        for d in all_db
+        if needle in d["name"].lower()
+        or needle in d["description"].lower()
+        or needle in d["domain"].lower()
+        or any(needle in tag.lower() for tag in d.get("tags", []))
+        or any(needle in tbl.lower() for tbl in d.get("linked_tables", []))
+    ]
+    matched_tables = await search_tables(
+        q,
+        groups,
+        bearer_token=user.raw_token,
+        is_simulating=user.is_simulating,
+        pinned_ids=pinned_tbl,
+    )
+
+    total = len(matched_ws) + len(matched_db) + len(matched_tables)
+    # Suppress telemetry during admin simulation so synthetic previews do not skew analytics.
+    if not user.is_simulating:
+        record_event(
+            user_oid=user.oid,
+            user_email=user.email,
+            department=user.department,
+            user_groups=groups,
+            event_type="search",
+            query_text=q.strip(),
+            results_count=total,
+        )
+
+    return UnifiedSearchResponse(
+        query=q.strip(),
+        workspaces=matched_ws,
+        dashboards=matched_db,
+        tables=matched_tables,
+        total_count=total,
+    )
+
+
+@router.get("/tables/{catalog}/{schema}/{table}", response_model=DictionaryTableDetail)
+async def inspect_table(
+    catalog: str,
+    schema: str,
+    table: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return column-level Data Dictionary metadata for a Unity Catalog table.
+
+    Raises:
+        HTTPException: 400 if an identifier contains unsafe characters; 404 if the table
+            does not exist or is not authorized for ``user.effective_groups``.
+    """
+    if not all(is_valid_table_segment(seg) for seg in (catalog, schema, table)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Unity Catalog table identifier.",
+        )
+    full_name = f"{catalog}.{schema}.{table}"
+    detail = await get_table_detail(
+        full_name,
+        user.effective_groups,
+        bearer_token=user.raw_token,
+        is_simulating=user.is_simulating,
+    )
+    if not detail:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Table '{full_name}' not found or not authorized for your Entra groups.",
+        )
+    return detail
+
+
+@router.post("/assistant", response_model=AssistantResponse)
+async def guided_assistant(
+    payload: AssistantQueryRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Answer a 'Where do I find X?' question using RBAC-filtered dashboards, tables, and stewards."""
+    result = await answer_where_to_find(
+        intent=payload.intent,
+        question=payload.question,
+        effective_groups=user.effective_groups,
+        domain=payload.domain,
+        bearer_token=user.raw_token,
+        is_simulating=user.is_simulating,
+    )
+    if not user.is_simulating:
+        record_event(
+            user_oid=user.oid,
+            user_email=user.email,
+            department=user.department,
+            user_groups=user.effective_groups,
+            event_type="assistant_query",
+            query_text=payload.question,
+            results_count=len(result["dashboards"]) + len(result["tables"]),
+        )
+    return result
+
+
+@router.post("/preferences")
+async def save_preference(
+    payload: PreferenceRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Pin an authorized asset or record it as recently accessed on the user's shelf."""
+    await _ensure_asset_accessible(payload.asset_type, payload.asset_id, user)
+    upsert_preference(user.oid, payload.asset_type, payload.asset_id, payload.pref_type)
+    pins, recents = get_user_preferences(user.oid)
+    return {"pinned_items": pins, "recent_items": recents}
+
+
+@router.delete("/preferences")
+async def remove_preference(
+    asset_type: str = Query(..., pattern="^(workspace|dashboard|table)$"),
+    asset_id: str = Query(..., min_length=1, max_length=255),
+    pref_type: str = Query("pin", pattern="^(pin|recent)$"),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Remove a pinned or recently accessed asset from the user's shelf."""
+    delete_preference(user.oid, asset_type, asset_id, pref_type)
+    pins, recents = get_user_preferences(user.oid)
+    return {"pinned_items": pins, "recent_items": recents}
+
+
+@router.post("/events")
+async def log_event(
+    payload: EventRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Record a portal utilization event and update recent items for asset opens.
+
+    Events sent while ``user.is_simulating`` is True are ignored so admin simulation
+    does not pollute utilization metrics or personal recent lists.
+    """
+    if user.is_simulating:
+        return {"status": "ignored_during_simulation"}
+
+    if payload.asset_type or payload.asset_id:
+        if payload.asset_type == "app" and payload.asset_id == "datadictionary":
+            pass
+        elif payload.asset_type in ("workspace", "dashboard", "table") and payload.asset_id:
+            await _ensure_asset_accessible(payload.asset_type, payload.asset_id, user)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid asset reference on utilization event.",
+            )
+
+    event_id = record_event(
+        user_oid=user.oid,
+        user_email=user.email,
+        department=user.department,
+        user_groups=user.effective_groups,
+        event_type=payload.event_type,
+        asset_type=payload.asset_type,
+        asset_id=payload.asset_id,
+        query_text=payload.query_text,
+        results_count=payload.results_count,
+    )
+    if (
+        payload.event_type in ("dashboard_open", "workspace_open", "dictionary_handoff")
+        and payload.asset_type in ("workspace", "dashboard", "table")
+        and payload.asset_id
+    ):
+        upsert_preference(user.oid, payload.asset_type, payload.asset_id, "recent")
+    return {"status": "recorded", "event_id": event_id}
+
+
+@router.post("/access-requests", response_model=AccessRequestOut, status_code=status.HTTP_201_CREATED)
+async def submit_access_request(
+    payload: AccessRequestCreate,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Submit a new access request for a discoverable workspace or dashboard.
+
+    Raises:
+        HTTPException: 404 if the target workspace or dashboard does not exist or is not discoverable.
+    """
+    try:
+        req = create_access_request(
+            user_oid=user.oid,
+            user_email=user.email,
+            user_name=user.name,
+            asset_type=payload.asset_type,
+            asset_id=payload.asset_id,
+            justification=payload.justification,
+            effective_groups=user.effective_groups,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    if not user.is_simulating:
+        record_event(
+            user_oid=user.oid,
+            user_email=user.email,
+            department=user.department,
+            user_groups=user.effective_groups,
+            event_type="access_request",
+            asset_type=payload.asset_type,
+            asset_id=payload.asset_id,
+        )
+    return req
+
+
+@router.get("/access-requests/mine", response_model=list[AccessRequestOut])
+async def my_access_requests(user: AuthenticatedUser = Depends(get_current_user)):
+    """Return all access requests submitted by the authenticated user."""
+    return list_access_requests(user_oid=user.oid)
