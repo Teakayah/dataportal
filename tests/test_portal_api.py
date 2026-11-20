@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from src.db import get_connection
+
 
 def test_unified_search_and_zero_result_tracking(client):
     res = client.get(
@@ -105,3 +107,59 @@ def test_access_request_workflow(client):
         },
     )
     assert hidden.status_code == 404
+
+
+def test_dashboards_workspace_filter_and_simulation_telemetry_suppression(client):
+    fin_headers = {"Authorization": "Bearer mock-finance"}
+
+    filtered = client.get(
+        "/api/v1/portal/dashboards?workspace_id=ws-finance-treasury",
+        headers=fin_headers,
+    )
+    assert filtered.status_code == 200
+    fin_dbs = filtered.json()
+    assert len(fin_dbs) >= 1
+    assert all(d["workspace_id"] == "ws-finance-treasury" for d in fin_dbs)
+
+    unauthorized_ws = client.get(
+        "/api/v1/portal/dashboards?workspace_id=ws-people-culture",
+        headers=fin_headers,
+    )
+    assert unauthorized_ws.status_code == 200
+    assert unauthorized_ws.json() == []
+
+    # Admin actions under X-Simulate-Groups must not write telemetry events or recents
+    conn = get_connection()
+    events_before = conn.execute("SELECT COUNT(*) FROM user_data.portal_events").fetchone()[0]
+    admin_headers = {"Authorization": "Bearer mock-admin"}
+    boot_before = client.get("/api/v1/portal/bootstrap", headers=admin_headers).json()
+    recents_before = {(r["asset_type"], r["asset_id"]) for r in boot_before["recent_items"]}
+
+    sim_headers = {
+        "Authorization": "Bearer mock-admin",
+        "X-Simulate-Groups": "finance_group",
+    }
+    ev = client.post(
+        "/api/v1/portal/events",
+        headers=sim_headers,
+        json={"event_type": "dashboard_open", "asset_type": "dashboard", "asset_id": "db-budget-variance"},
+    )
+    assert ev.status_code == 200
+    assert ev.json() == {"status": "ignored_during_simulation"}
+
+    assert client.get("/api/v1/portal/search?q=ltv", headers=sim_headers).status_code == 200
+    assert (
+        client.post(
+            "/api/v1/portal/assistant",
+            headers=sim_headers,
+            json={"intent": "kpi_dashboard", "question": "budget variance"},
+        ).status_code
+        == 200
+    )
+
+    events_after = conn.execute("SELECT COUNT(*) FROM user_data.portal_events").fetchone()[0]
+    assert events_after == events_before
+
+    boot_after = client.get("/api/v1/portal/bootstrap", headers=admin_headers).json()
+    recents_after = {(r["asset_type"], r["asset_id"]) for r in boot_after["recent_items"]}
+    assert recents_after == recents_before

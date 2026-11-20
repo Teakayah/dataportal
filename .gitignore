@@ -9,3 +9,10 @@ data/*.duckdb.wal
 frontend/node_modules/
 frontend/dist/
 .DS_Store
+portal.config.yaml
+portal.config.*.yaml
+!portal.config.example.yaml
+rendered-k8s/
+values.local.yaml
+values.*.yaml
+!values.yaml

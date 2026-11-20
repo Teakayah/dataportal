@@ -1,0 +1,6 @@
+apiVersion: v2
+name: data-portal
+description: Editorial front-door portal for Power BI workspaces, dashboards, and Business Data Dictionary
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

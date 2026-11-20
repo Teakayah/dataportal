@@ -93,8 +93,8 @@ MOCK_PERSONAS: dict[str, dict] = {
     "admin": {
         "id": "admin",
         "label": "Portal Administrator",
-        "name": "Nicolas Leclerc",
-        "email": "nicolas.leclerc@acme.com",
+        "name": "Portal Admin",
+        "email": "admin@acme.com",
         "department": "Data Stewardship",
         "groups": [
             "admin_group",

@@ -1,0 +1,85 @@
+# Single-file integration template for Data Portal.
+# Copy to `portal.config.yaml` (gitignored), fill in your target environment values,
+# and render `.env` + `rendered-k8s/` with:
+#   python scripts/configure_env.py portal.config.yaml --out-env .env --out-k8s rendered-k8s --emit-configmap
+#
+# Never commit `portal.config.yaml` or `.env` containing real client secrets or API keys.
+
+app:
+  # "development" or "production"
+  environment: development
+  # Container / uvicorn listening port
+  port: 8000
+  # Only honored when environment == "development"
+  enable_mock_auth: true
+  # Populate sample Power BI catalog, demo UC tables, notices, and 14d events on empty DB
+  # Production deployments should set false
+  demo_data: true
+  # Explicit CORS origins (never use "*" with credentials).
+  # In production Kubernetes, leave empty to default to https://<kubernetes.ingress_host> or set explicitly.
+  allowed_origins:
+    - http://localhost:8000
+    - http://127.0.0.1:8000
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+
+auth:
+  # Microsoft Entra ID OIDC / JWKS configuration
+  tenant_id: ""
+  client_id: ""
+  client_secret: ""
+  # Leave blank to fall back to auth.client_id
+  api_audience: ""
+  redirect_uri: http://localhost:8000/api/v1/auth/callback
+  # Production deployments should use Entra ID Group Object IDs
+  admin_groups:
+    - admin_group
+  editor_groups:
+    - editor_group
+    - finance_group
+    - admin_group
+
+storage:
+  # Companion datadictionnary read-only DuckDB (in Kubernetes: /data/dict.duckdb)
+  duckdb_catalog_path: ./data/dict.duckdb
+  # Data Portal operational DuckDB store (in Kubernetes: /data/portal_user_data.duckdb)
+  user_data_path: ./data/portal_user_data.duckdb
+
+datadictionary:
+  # Companion Streamlit UI URL (in Kubernetes behind ingress: /dictionary)
+  app_url: http://localhost:8501
+  # Companion dd-api FastAPI base URL (in Kubernetes: http://dd-api-service:8080; blank uses local fallback)
+  api_url: http://localhost:8080
+
+powerbi:
+  # Optional Service Principal credentials for live Power BI REST API sync
+  tenant_id: ""
+  client_id: ""
+  client_secret: ""
+
+assistant_llm:
+  # Optional HTTP POST JSON endpoint + Bearer key for Guided Helper summary enrichment
+  endpoint: ""
+  api_key: ""
+
+kubernetes:
+  namespace: data-dictionary
+  image_repository: ghcr.io/org/data-portal
+  image_tag: latest
+  # Optional imagePullSecrets name when pulling from a private registry
+  image_pull_secret: ""
+  ingress_class_name: nginx
+  # Replace .internal host and letsencrypt-prod when deploying with real DNS / internal CA
+  ingress_host: datadictionary.internal
+  tls_secret_name: dd-tls-cert
+  cert_manager_cluster_issuer: letsencrypt-prod
+  ingress_controller_namespace: ingress-nginx
+  # Companion datadictionnary Services and shared cluster objects
+  dd_service_name: dd-service
+  dd_service_port: 8501
+  dd_api_service_name: dd-api-service
+  dd_api_service_port: 8080
+  dd_api_app_label: dd-api
+  pvc_name: dd-data
+  configmap_name: dd-config
+  secret_name: dd-secrets

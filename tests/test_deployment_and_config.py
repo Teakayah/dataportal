@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import yaml
 
 from src import config
+from scripts import configure_env
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -172,6 +174,8 @@ def test_k8s_service_ingress_hpa_pdb_networkpolicy_consistency():
     dict_ing = ing_by_name["dd-dictionary-ingress"]
     assert portal_ing["metadata"]["namespace"] == ns
     assert dict_ing["metadata"]["namespace"] == ns
+    assert portal_ing["spec"]["ingressClassName"] == "nginx"
+    assert dict_ing["spec"]["ingressClassName"] == "nginx"
 
     assert portal_ing["metadata"]["annotations"]["nginx.ingress.kubernetes.io/force-ssl-redirect"] == "true"
     assert portal_ing["metadata"]["annotations"]["nginx.ingress.kubernetes.io/proxy-read-timeout"] == "60"
@@ -224,7 +228,7 @@ def test_k8s_service_ingress_hpa_pdb_networkpolicy_consistency():
     assert dns_rule["to"][0]["podSelector"]["matchLabels"]["k8s-app"] == "kube-dns"
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "--workers" in dockerfile and '"1"' in dockerfile
+    assert "--workers 1" in dockerfile and "PORT" in dockerfile
     assert "USER 10001:10001" in dockerfile
     assert "requirements.txt" in dockerfile
     assert "requirements-dev.txt" not in dockerfile
@@ -235,3 +239,213 @@ def test_k8s_service_ingress_hpa_pdb_networkpolicy_consistency():
     dev_reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8").lower()
     assert "-r requirements.txt" in dev_reqs
     assert "pytest" in dev_reqs
+
+
+def test_portal_config_yaml_and_configure_env_renderer(tmp_path: Path):
+    """Verify ``portal.config.example.yaml`` and ``scripts/configure_env.py`` cover all config & K8s fields."""
+    example_cfg = configure_env.load_config(ROOT / "portal.config.example.yaml")
+    env_map = configure_env.build_env_map(example_cfg)
+    config_vars = _extract_config_env_vars(ROOT / "src" / "config.py")
+    assert set(env_map) - {"PORT"} == config_vars
+
+    env_text = configure_env.render_env_file(example_cfg)
+    assert "ALLOWED_ORIGINS=http://localhost:8000,http://127.0.0.1:8000,http://localhost:5173,http://127.0.0.1:5173" in env_text
+    assert "ENABLE_MOCK_AUTH=true" in env_text
+
+    custom_cfg = {
+        "app": {
+            "environment": "production",
+            "port": 9000,
+            "enable_mock_auth": False,
+            "demo_data": False,
+            "allowed_origins": ["https://portal.example.org"],
+        },
+        "auth": {
+            "tenant_id": "tenant-abc",
+            "client_id": "client-xyz",
+            "client_secret": "super-secret-value",
+            "api_audience": "api://portal-prod",
+            "redirect_uri": "https://portal.example.org/api/v1/auth/callback",
+            "admin_groups": ["00000000-0000-0000-0000-000000000001"],
+            "editor_groups": ["00000000-0000-0000-0000-000000000002"],
+        },
+        "storage": {
+            "duckdb_catalog_path": "/mnt/data/dict.duckdb",
+            "user_data_path": "/mnt/data/portal.duckdb",
+        },
+        "datadictionary": {
+            "app_url": "/dictionary",
+            "api_url": "http://custom-dd-api:8088",
+        },
+        "powerbi": {"tenant_id": "", "client_id": "", "client_secret": "pbi-secret"},
+        "assistant_llm": {"endpoint": "", "api_key": "llm-secret"},
+        "kubernetes": {
+            "namespace": "analytics-prod",
+            "image_repository": "ghcr.io/myorg/dataportal",
+            "image_tag": "v1.2.3",
+            "image_pull_secret": "ghcr-pull-secret",
+            "ingress_class_name": "internal-nginx",
+            "ingress_host": "portal.example.org",
+            "tls_secret_name": "portal-tls",
+            "cert_manager_cluster_issuer": "corp-ca-issuer",
+            "ingress_controller_namespace": "corp-ingress",
+            "dd_service_name": "custom-dd-ui",
+            "dd_service_port": 8502,
+            "dd_api_service_name": "custom-dd-api",
+            "dd_api_service_port": 8088,
+            "dd_api_app_label": "custom-dd-api-lbl",
+            "pvc_name": "analytics-pvc",
+            "configmap_name": "analytics-config",
+            "secret_name": "analytics-secrets",
+        },
+    }
+
+    out_dir = tmp_path / "rendered"
+    written = configure_env.render_k8s_manifests(
+        custom_cfg,
+        ROOT / "k8s",
+        out_dir,
+        emit_configmap=True,
+    )
+    assert len(written) == 7
+
+    dep = yaml.safe_load((out_dir / "deployment-portal.yaml").read_text(encoding="utf-8"))
+    assert dep["metadata"]["namespace"] == "analytics-prod"
+    pod_spec = dep["spec"]["template"]["spec"]
+    assert pod_spec["imagePullSecrets"] == [{"name": "ghcr-pull-secret"}]
+    container = pod_spec["containers"][0]
+    assert container["image"] == "ghcr.io/myorg/dataportal:v1.2.3"
+    assert container["ports"][0]["containerPort"] == 9000
+    assert container["livenessProbe"]["httpGet"]["port"] == 9000
+    assert container["readinessProbe"]["httpGet"]["port"] == 9000
+    assert container["startupProbe"]["httpGet"]["port"] == 9000
+    dep_env = {item["name"]: item for item in container["env"]}
+    assert dep_env["PORT"]["value"] == "9000"
+    assert dep_env["ALLOWED_ORIGINS"]["value"] == "https://portal.example.org"
+    assert dep_env["TENANT_ID"]["valueFrom"]["configMapKeyRef"]["name"] == "analytics-config"
+    assert dep_env["CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "analytics-secrets"
+    assert pod_spec["volumes"][0]["persistentVolumeClaim"]["claimName"] == "analytics-pvc"
+
+    svc = yaml.safe_load((out_dir / "service-portal.yaml").read_text(encoding="utf-8"))
+    assert svc["metadata"]["namespace"] == "analytics-prod"
+    assert svc["spec"]["ports"][0]["targetPort"] == 9000
+
+    ings = list(yaml.safe_load_all((out_dir / "ingress-portal.yaml").read_text(encoding="utf-8")))
+    for ing in ings:
+        assert ing["metadata"]["namespace"] == "analytics-prod"
+        assert ing["metadata"]["annotations"]["cert-manager.io/cluster-issuer"] == "corp-ca-issuer"
+        assert ing["spec"]["ingressClassName"] == "internal-nginx"
+        assert ing["spec"]["tls"][0]["hosts"] == ["portal.example.org"]
+        assert ing["spec"]["tls"][0]["secretName"] == "portal-tls"
+        assert ing["spec"]["rules"][0]["host"] == "portal.example.org"
+    ing_by_name = {d["metadata"]["name"]: d for d in ings}
+    mcp_backend = ing_by_name["dd-portal-ingress"]["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]
+    assert (mcp_backend["name"], mcp_backend["port"]["number"]) == ("custom-dd-api", 8088)
+    dd_backend = ing_by_name["dd-dictionary-ingress"]["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]
+    assert (dd_backend["name"], dd_backend["port"]["number"]) == ("custom-dd-ui", 8502)
+
+    netpol = yaml.safe_load((out_dir / "networkpolicy-portal.yaml").read_text(encoding="utf-8"))
+    assert netpol["metadata"]["namespace"] == "analytics-prod"
+    assert netpol["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] == "corp-ingress"
+    assert netpol["spec"]["ingress"][0]["ports"][0]["port"] == 9000
+    assert netpol["spec"]["egress"][1]["to"][0]["podSelector"]["matchLabels"]["app"] == "custom-dd-api-lbl"
+    assert netpol["spec"]["egress"][1]["ports"][0]["port"] == 8088
+
+    cm = yaml.safe_load((out_dir / "configmap-portal.yaml").read_text(encoding="utf-8"))
+    assert cm["metadata"]["name"] == "analytics-config"
+    assert cm["metadata"]["namespace"] == "analytics-prod"
+    assert cm["data"]["TENANT_ID"] == "tenant-abc"
+    assert cm["data"]["ADMIN_GROUPS"] == "00000000-0000-0000-0000-000000000001"
+    assert "PBI_TENANT_ID" not in cm["data"]
+    assert "ASSISTANT_LLM_ENDPOINT" not in cm["data"]
+    for secret_key in ("CLIENT_SECRET", "PBI_CLIENT_SECRET", "ASSISTANT_LLM_API_KEY"):
+        assert secret_key not in cm["data"]
+    cm_raw = (out_dir / "configmap-portal.yaml").read_text(encoding="utf-8")
+    assert "super-secret-value" not in cm_raw
+    assert "pbi-secret" not in cm_raw
+    assert "llm-secret" not in cm_raw
+
+    warnings = configure_env.validate_config(
+        {
+            "app": {"environment": "production", "enable_mock_auth": True, "allowed_origins": ["*"]},
+            "auth": {"tenant_id": "", "client_id": ""},
+            "kubernetes": {"ingress_host": "portal.internal", "cert_manager_cluster_issuer": "letsencrypt-prod"},
+        }
+    )
+    assert len(warnings) == 4
+    assert any("enable_mock_auth" in w for w in warnings)
+    assert any("tenant_id" in w for w in warnings)
+    assert any("'*'" in w for w in warnings)
+    assert any(".internal" in w for w in warnings)
+
+
+def test_helm_chart_and_top_level_values_consistency():
+    """Verify top-level ``values.yaml`` matches ``charts/data-portal/values.yaml`` and Helm templates."""
+    root_values_raw = (ROOT / "values.yaml").read_text(encoding="utf-8")
+    chart_dir = ROOT / "charts" / "data-portal"
+    chart_values_raw = (chart_dir / "values.yaml").read_text(encoding="utf-8")
+    assert root_values_raw == chart_values_raw
+
+    chart_meta = yaml.safe_load((chart_dir / "Chart.yaml").read_text(encoding="utf-8"))
+    assert chart_meta["apiVersion"] == "v2"
+    assert chart_meta["name"] == "data-portal"
+    assert chart_meta["type"] == "application"
+
+    values = yaml.safe_load(root_values_raw)
+    required_sections = {
+        "image",
+        "app",
+        "configMap",
+        "secrets",
+        "persistence",
+        "companion",
+        "ingress",
+        "networkPolicy",
+        "autoscaling",
+        "podDisruptionBudget",
+        "resources",
+        "securityContext",
+        "podSecurityContext",
+    }
+    assert required_sections <= set(values)
+
+    # Single-writer DuckDB & non-root hardening defaults
+    assert values["replicaCount"] == 1
+    assert values["strategy"]["type"] == "Recreate"
+    assert values["autoscaling"]["maxReplicas"] == 1
+    assert values["securityContext"]["readOnlyRootFilesystem"] is True
+    assert values["securityContext"]["runAsUser"] == 10001
+    assert values["app"]["environment"] == "production"
+    assert values["app"]["enableMockAuth"] is False
+
+    # Secrets must default to empty in version-controlled values.yaml
+    assert values["secrets"]["create"] is False
+    assert values["secrets"]["clientSecret"] == ""
+    assert values["secrets"]["pbiClientSecret"] == ""
+    assert values["secrets"]["assistantLlmApiKey"] == ""
+
+    expected_templates = {
+        "_helpers.tpl",
+        "deployment.yaml",
+        "service.yaml",
+        "ingress.yaml",
+        "networkpolicy.yaml",
+        "hpa.yaml",
+        "pdb.yaml",
+        "configmap.yaml",
+        "secret.yaml",
+        "pvc.yaml",
+    }
+    templates_dir = chart_dir / "templates"
+    actual_templates = {p.name for p in templates_dir.iterdir() if p.is_file()}
+    assert expected_templates == actual_templates
+
+    opener_re = re.compile(r"\{\{-?\s*(?:if|with|range|define)\b")
+    closer_re = re.compile(r"\{\{-?\s*end\b")
+    for tpl_path in sorted(templates_dir.iterdir()):
+        text = tpl_path.read_text(encoding="utf-8")
+        assert text.count("{{") == text.count("}}"), f"Unbalanced braces in {tpl_path.name}"
+        assert len(opener_re.findall(text)) == len(closer_re.findall(text)), (
+            f"Unbalanced Helm block statements in {tpl_path.name}"
+        )
+        assert "envFrom" not in text, f"envFrom must not be used in {tpl_path.name}"

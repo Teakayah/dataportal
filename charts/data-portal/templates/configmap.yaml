@@ -1,0 +1,27 @@
+{{- if .Values.configMap.create -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.configMap.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "data-portal.labels" . | nindent 4 }}
+data:
+  TENANT_ID: {{ .Values.configMap.data.tenantId | quote }}
+  CLIENT_ID: {{ .Values.configMap.data.clientId | quote }}
+  REDIRECT_URI: {{ .Values.configMap.data.redirectUri | quote }}
+  ADMIN_GROUPS: {{ join "," .Values.configMap.data.adminGroups | quote }}
+  EDITOR_GROUPS: {{ join "," .Values.configMap.data.editorGroups | quote }}
+  {{- if .Values.configMap.data.apiAudience }}
+  API_AUDIENCE: {{ .Values.configMap.data.apiAudience | quote }}
+  {{- end }}
+  {{- if .Values.configMap.data.pbiTenantId }}
+  PBI_TENANT_ID: {{ .Values.configMap.data.pbiTenantId | quote }}
+  {{- end }}
+  {{- if .Values.configMap.data.pbiClientId }}
+  PBI_CLIENT_ID: {{ .Values.configMap.data.pbiClientId | quote }}
+  {{- end }}
+  {{- if .Values.configMap.data.assistantLlmEndpoint }}
+  ASSISTANT_LLM_ENDPOINT: {{ .Values.configMap.data.assistantLlmEndpoint | quote }}
+  {{- end }}
+{{- end }}

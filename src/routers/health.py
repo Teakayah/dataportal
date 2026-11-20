@@ -5,7 +5,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, status
 
-from src.db import get_connection
+from src.db import _DB_LOCK, get_connection
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["meta"])
@@ -26,7 +26,8 @@ async def readiness() -> dict[str, str]:
     """
     try:
         conn = get_connection()
-        conn.execute("SELECT 1").fetchone()
+        with _DB_LOCK:
+            conn.execute("SELECT 1").fetchone()
     except Exception as exc:
         logger.error("Readiness check failed: %s", exc)
         raise HTTPException(

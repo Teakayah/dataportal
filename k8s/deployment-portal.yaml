@@ -39,6 +39,7 @@ spec:
       containers:
         - name: portal
           # Substitute ${IMAGE_TAG} with an immutable release tag or @sha256:<digest> in CD.
+          # Add imagePullSecrets to the pod spec when pulling from a private container registry.
           image: ghcr.io/org/data-portal:${IMAGE_TAG}
           imagePullPolicy: Always
           ports:
@@ -176,6 +177,8 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+      # Shared resources (dd-data PVC, dd-config ConfigMap, dd-secrets Secret) are
+      # provisioned alongside the companion datadictionnary deployment.
       volumes:
         - name: data
           persistentVolumeClaim:

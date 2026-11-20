@@ -60,7 +60,10 @@ graph TD
 | `frontend/` | React/TypeScript SPA (`src/`), design tokens & static assets (`public/`), build output (`dist/`). |
 | `locale/` | Bilingual `en.json` and `fr.json` translation dictionaries. |
 | `scripts/build_frontend.mjs` | Vite wrapper + zero-dependency offline TSX transpiler and lightweight React DOM runtime. |
+| `scripts/configure_env.py` | Environment configuration renderer and validator producing `.env`, rendered `k8s/*.yaml`, and optional non-secret `ConfigMap`. |
+| `portal.config.example.yaml` | Single-file environment integration template rendered into `.env` and `rendered-k8s/` by `scripts/configure_env.py`. |
 | `k8s/` | Production Kubernetes manifests (single-replica `Deployment` `Recreate`, `Service`, split `Ingress`, `NetworkPolicy`, capped `HPA`, `PDB`). |
+| `values.yaml` & `charts/data-portal/` | Top-level Helm values and Helm v2 chart mirroring the hardened Kubernetes topology (`Deployment`, `Service`, split `Ingress`, `NetworkPolicy`, `HPA`, `PDB`, optional `ConfigMap`/`Secret`/`PVC`). |
 | `.github/workflows/` | GitHub Actions `ci.yml` (tests, Playwright/`axe-core` WCAG, performance, i18n/docs, security/K8s scans) and `cd.yml` (GHCR, Trivy, `kubeconform`, deploy). |
 | `tests/` | Pytest API, RBAC, security, deployment/config, accessibility/`axe-core`, `@pytest.mark.performance`, and Playwright UI E2E suites. |
 

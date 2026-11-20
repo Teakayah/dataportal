@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import duckdb
 
-from src.config import get_user_data_path
+from src.config import get_user_data_path, is_demo_mode
 
 # DuckDB connections are not safe for concurrent multi-threaded execution without external
 # synchronization; serialize all reads/writes with a re-entrant lock per process.
@@ -243,11 +243,12 @@ def _init_schema_and_seed(conn: duckdb.DuckDBPyConnection) -> None:
         """
     )
 
-    count_ws = conn.execute("SELECT COUNT(*) FROM user_data.portal_workspaces").fetchone()[0]
-    if count_ws == 0:
-        _seed_initial_data(conn)
-    else:
-        _refresh_user_facing_notices(conn)
+    if is_demo_mode():
+        count_ws = conn.execute("SELECT COUNT(*) FROM user_data.portal_workspaces").fetchone()[0]
+        if count_ws == 0:
+            _seed_initial_data(conn)
+        else:
+            _refresh_user_facing_notices(conn)
 
 
 def _refresh_user_facing_notices(conn: duckdb.DuckDBPyConnection) -> None:
@@ -725,7 +726,7 @@ def _seed_initial_data(conn: duckdb.DuckDBPyConnection) -> None:
             "notice",
             json.dumps(["SELECT_ALL_USERS"]),
             True,
-            "nicolas.leclerc@acme.com",
+            "admin@acme.com",
             _utc_iso(now - timedelta(hours=5)),
         ),
         (

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -34,7 +35,7 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
     root = str(Path(__file__).resolve().parent.parent)
     proc = subprocess.Popen(
         [
-            "/opt/homebrew/bin/python3.11",
+            sys.executable,
             "-m",
             "uvicorn",
             "src.main:app",

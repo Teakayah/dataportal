@@ -8,7 +8,8 @@ metadata:
     app.kubernetes.io/component: ingress
     app.kubernetes.io/part-of: data-dictionary
   annotations:
-    kubernetes.io/ingress.class: nginx
+    # Template placeholders paired with datadictionnary: Let's Encrypt requires a
+    # public DNS domain; replace with an internal CA ClusterIssuer for .internal hosts.
     cert-manager.io/cluster-issuer: letsencrypt-prod
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
@@ -25,6 +26,7 @@ metadata:
       more_set_headers "Permissions-Policy: geolocation=(), microphone=(), camera=()";
       more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
 spec:
+  ingressClassName: nginx
   tls:
     - hosts:
         - datadictionary.internal
@@ -58,7 +60,8 @@ metadata:
     app.kubernetes.io/component: ingress
     app.kubernetes.io/part-of: data-dictionary
   annotations:
-    kubernetes.io/ingress.class: nginx
+    # Template placeholders paired with datadictionnary: Let's Encrypt requires a
+    # public DNS domain; replace with an internal CA ClusterIssuer for .internal hosts.
     cert-manager.io/cluster-issuer: letsencrypt-prod
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
@@ -75,6 +78,7 @@ metadata:
       more_set_headers "Permissions-Policy: geolocation=(), microphone=(), camera=()";
       more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
 spec:
+  ingressClassName: nginx
   tls:
     - hosts:
         - datadictionary.internal

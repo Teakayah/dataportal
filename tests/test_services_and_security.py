@@ -347,6 +347,28 @@ def test_empty_groups_only_matches_select_all_users(client):
     }
 
 
+def test_init_schema_skips_demo_seeding_when_demo_data_false(tmp_path: Path, monkeypatch):
+    """Initializing a fresh DuckDB with ``DEMO_DATA=false`` creates schema without demo rows."""
+    db_path = tmp_path / "prod_empty.duckdb"
+    monkeypatch.setenv("DEMO_DATA", "false")
+    monkeypatch.setenv("USER_DATA_PATH", str(db_path))
+    db.reset_connections()
+    try:
+        conn = db.get_connection()
+        for tbl in (
+            "portal_workspaces",
+            "portal_dashboards",
+            "portal_permissions",
+            "portal_announcements",
+            "portal_events",
+            "demo_uc_tables",
+        ):
+            count = conn.execute(f"SELECT COUNT(*) FROM user_data.{tbl}").fetchone()[0]
+            assert count == 0, f"Expected empty user_data.{tbl} when DEMO_DATA=false"
+    finally:
+        db.reset_connections()
+
+
 def test_resolve_access_request_grants_view_or_rejects(client):
     """Approving with ``grant_group`` inserts a ``VIEW`` grant; rejecting does not."""
     req = db.create_access_request(
@@ -716,7 +738,7 @@ def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypat
             return httpx.Response(404, request=req)
 
     monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", FakePbiClient)
-    res = asyncio.run(pbi_sync.run_powerbi_sync("nicolas.leclerc@acme.com"))
+    res = asyncio.run(pbi_sync.run_powerbi_sync("admin@acme.com"))
     assert res["sync_mode"] == "live_powerbi_rest_api"
     assert res["workspaces_checked"] == 2
     assert res["dashboards_updated"] == 2
@@ -747,8 +769,81 @@ def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypat
             raise httpx.ConnectError("Power BI unreachable")
 
     monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", BrokenPbiClient)
-    fallback = asyncio.run(pbi_sync.run_powerbi_sync("nicolas.leclerc@acme.com"))
+    fallback = asyncio.run(pbi_sync.run_powerbi_sync("admin@acme.com"))
     assert fallback["sync_mode"] == "curated_hybrid_reconciliation"
+
+
+def test_pbi_sync_uses_configured_admin_groups(client, monkeypatch):
+    """Newly discovered Power BI workspaces and reports grant ADMIN access to ``ADMIN_GROUPS``."""
+    monkeypatch.setenv("ADMIN_GROUPS", "custom-entra-admin-oid, sec-admin-oid")
+    monkeypatch.setenv("PBI_TENANT_ID", "pbi-tenant")
+    monkeypatch.setenv("PBI_CLIENT_ID", "pbi-client")
+    monkeypatch.setenv("PBI_CLIENT_SECRET", "pbi-secret")
+
+    new_ws_guid = "cccccccc-1111-2222-3333-444444444444"
+    new_rpt_guid = "dddddddd-1111-2222-3333-444444444444"
+
+    class CustomAdminPbiClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None):
+            return httpx.Response(
+                200,
+                json={"access_token": "pbi-access-token"},
+                request=httpx.Request("POST", url),
+            )
+
+        async def get(self, url, headers=None):
+            req = httpx.Request("GET", url)
+            if url.endswith("/groups"):
+                return httpx.Response(
+                    200,
+                    json={"value": [{"id": new_ws_guid, "name": "Custom Admin PBI Workspace"}]},
+                    request=req,
+                )
+            if url.endswith(f"/groups/{new_ws_guid}/reports"):
+                return httpx.Response(
+                    200,
+                    json={"value": [{"id": new_rpt_guid, "name": "Custom Admin PBI Report"}]},
+                    request=req,
+                )
+            return httpx.Response(404, request=req)
+
+    monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", CustomAdminPbiClient)
+    res = asyncio.run(pbi_sync.run_powerbi_sync("admin@acme.com"))
+    assert res["sync_mode"] == "live_powerbi_rest_api"
+
+    new_ws_id = f"ws-{new_ws_guid[:8]}"
+    new_db_id = f"db-{new_rpt_guid[:8]}"
+
+    custom_ws = {
+        w["workspace_id"]
+        for w in db.list_authorized_workspaces(["custom-entra-admin-oid"], include_discoverable=False)
+    }
+    second_ws = {
+        w["workspace_id"]
+        for w in db.list_authorized_workspaces(["sec-admin-oid"], include_discoverable=False)
+    }
+    default_ws = {
+        w["workspace_id"]
+        for w in db.list_authorized_workspaces(["admin_group"], include_discoverable=False)
+    }
+    assert new_ws_id in custom_ws
+    assert new_ws_id in second_ws
+    assert new_ws_id not in default_ws
+
+    custom_db = {
+        d["dashboard_id"]
+        for d in db.list_authorized_dashboards(["custom-entra-admin-oid"], include_discoverable=False)
+    }
+    assert new_db_id in custom_db
 
 
 # ---------------------------------------------------------------------------

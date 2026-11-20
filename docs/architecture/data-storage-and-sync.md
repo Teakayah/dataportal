@@ -5,7 +5,7 @@ Data Portal uses embedded **DuckDB** (`USER_DATA_PATH`) for operational persiste
 ## DuckDB Connection & Locking (`src/db.py`)
 
 - `get_connection(db_path=None)` maintains a process-local cache (`_CONNECTIONS`) keyed by `USER_DATA_PATH` and guards all reads/writes with a reentrant lock (`_DB_LOCK = threading.RLock()`).
-- On first access for a path (`_INITIALIZED_PATHS`), `_init_schema_and_seed` creates the `user_data` schema and all 11 tables, then seeds initial Power BI workspaces, dashboards, RBAC grants, demo Unity Catalog tables/columns/permissions, announcements, pins, an initial pending access request, and 14 days of realistic utilization events if `user_data.portal_workspaces` is empty.
+- On first access for a path (`_INITIALIZED_PATHS`), `_init_schema_and_seed` creates the `user_data` schema and all 11 tables, and when `DEMO_DATA=true` (`is_demo_mode()`) seeds initial Power BI workspaces, dashboards, RBAC grants, demo Unity Catalog tables/columns/permissions, announcements, pins, an initial pending access request, and 14 days of realistic utilization events if `user_data.portal_workspaces` is empty.
 - On existing databases, `_refresh_user_facing_notices` keeps the three default notice rows (`ann-uc-sync`, `ann-ltv-v2`, `ann-q4-close`) updated with user-facing copy.
 - `reset_connections()` closes and clears cached handles for test isolation.
 

@@ -1,0 +1,207 @@
+# Top-level Helm values for deploying Data Portal (`charts/data-portal`).
+# Copy to a gitignored override file (e.g. `values.prod.yaml`) for environment-specific installs:
+#   helm upgrade --install dd-portal ./charts/data-portal -n data-dictionary --create-namespace -f values.prod.yaml
+#
+# Never commit real client secrets or API keys into this file; reuse existing Kubernetes
+# secrets (`secrets.create: false`) or supply secrets via `--set` / External Secrets.
+
+nameOverride: ""
+fullnameOverride: "dd-portal"
+
+# Single replica + Recreate strategy are required while operational state uses embedded DuckDB
+# (USER_DATA_PATH acquires an exclusive OS file lock on the shared RWO PVC).
+replicaCount: 1
+strategy:
+  type: Recreate
+
+image:
+  repository: ghcr.io/org/data-portal
+  tag: latest
+  # Optional immutable @sha256:... digest (takes precedence over tag when set)
+  digest: ""
+  pullPolicy: Always
+
+# Add pull secret names when pulling from a private container registry
+imagePullSecrets: []
+
+serviceAccount:
+  automountServiceAccountToken: false
+
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: "200m"
+    memory: "256Mi"
+    ephemeral-storage: "128Mi"
+  limits:
+    cpu: "1000m"
+    memory: "768Mi"
+    ephemeral-storage: "512Mi"
+
+probes:
+  startup:
+    path: /health/ready
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 12
+  liveness:
+    path: /health/live
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    path: /health/ready
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+service:
+  name: dd-portal-service
+  type: ClusterIP
+  port: 8000
+  targetPort: 8000
+
+app:
+  # "production" or "development"
+  environment: production
+  # Mock auth is always ignored in production regardless of this flag
+  enableMockAuth: false
+  # Seed sample showcase workspaces, dashboards, UC tables, and events on empty DB
+  demoData: false
+  port: 8000
+  duckdbCatalogPath: /data/dict.duckdb
+  userDataPath: /data/portal_user_data.duckdb
+  ddAppUrl: /dictionary
+  ddApiUrl: http://dd-api-service:8080
+  # Explicit CORS origins; falls back to https://<ingress.host> if empty
+  allowedOrigins:
+    - https://datadictionary.internal
+
+configMap:
+  # Default false to share `dd-config` with datadictionnary; set true for standalone installs
+  create: false
+  name: dd-config
+  data:
+    tenantId: ""
+    clientId: ""
+    apiAudience: ""
+    redirectUri: "https://datadictionary.internal/api/v1/auth/callback"
+    adminGroups:
+      - admin_group
+    editorGroups:
+      - editor_group
+      - finance_group
+      - admin_group
+    pbiTenantId: ""
+    pbiClientId: ""
+    assistantLlmEndpoint: ""
+
+secrets:
+  # Default false to reuse pre-provisioned `dd-secrets` / External Secrets;
+  # if create: true, pass values via `--set` rather than committing them to git
+  create: false
+  name: dd-secrets
+  clientSecret: ""
+  pbiClientSecret: ""
+  assistantLlmApiKey: ""
+
+persistence:
+  enabled: true
+  # Default shares the companion `dd-data` RWO PVC; clear existingClaim and set create: true for standalone installs
+  existingClaim: dd-data
+  create: false
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 2Gi
+  mountPath: /data
+
+companion:
+  ddServiceName: dd-service
+  ddServicePort: 8501
+  ddApiServiceName: dd-api-service
+  ddApiServicePort: 8080
+  ddApiAppLabel: dd-api
+
+ingress:
+  enabled: true
+  className: nginx
+  # Template placeholder: replace .internal and letsencrypt-prod with your real DNS / ClusterIssuer
+  host: datadictionary.internal
+  tls:
+    enabled: true
+    secretName: dd-tls-cert
+    clusterIssuer: letsencrypt-prod
+  rateLimit:
+    rps: "20"
+    burstMultiplier: "5"
+  # Requires allow-snippet-annotations enabled in ingress-nginx
+  enableSnippetHeaders: true
+  portal:
+    proxyTimeout: "60"
+    routeMcp: true
+  dictionary:
+    enabled: true
+    path: /dictionary
+    proxyTimeout: "3600"
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: ingress-nginx
+  allowPublicHttpsEgress: true
+  blockedEgressCidrs:
+    - 169.254.169.254/32
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  dnsNamespace: kube-system
+  dnsPodAppLabel: kube-dns
+
+autoscaling:
+  enabled: true
+  # Capped at 1 replica while embedded DuckDB backs portal state
+  minReplicas: 1
+  maxReplicas: 1
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  # Single-replica DuckDB deployment: allow 1 unavailable pod so node drains are not deadlocked
+  maxUnavailable: 1
+
+nodeSelector: {}
+tolerations: []
+extraEnv: []
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app: dd-portal
+          topologyKey: kubernetes.io/hostname

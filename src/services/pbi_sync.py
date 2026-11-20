@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from src.config import get_pbi_credentials
+from src.config import get_admin_groups, get_pbi_credentials
 from src.db import _DB_LOCK, _utc_iso, get_connection
 from src.models import validate_http_url
 
@@ -30,12 +30,13 @@ async def run_powerbi_sync(actor_email: str) -> dict[str, Any]:
 
     Curated attributes (``linked_tables``, ``steward_email``, ``domain``, custom
     ``portal_permissions``, ``is_featured``, ``is_discoverable``) are always preserved
-    during live API sync. Newly discovered assets default to ``admin_group`` ``ADMIN``
-    visibility until a steward assigns broader Entra groups. If Power BI credentials are
-    missing or the remote API fails, falls back to curated reconciliation and logs an audit
+    during live API sync. Newly discovered assets default to configured ``ADMIN_GROUPS``
+    ``ADMIN`` visibility until a steward assigns broader Entra groups. If Power BI credentials
+    are missing or the remote API fails, falls back to curated reconciliation and logs an audit
     record in ``user_data.pending_sync``.
     """
     tenant_id, client_id, client_secret = get_pbi_credentials()
+    admin_groups = sorted(get_admin_groups()) or ["admin_group"]
     now_iso = _utc_iso()
 
     if tenant_id and client_id and client_secret:
@@ -98,11 +99,12 @@ async def run_powerbi_sync(actor_email: str) -> dict[str, Any]:
                                     now_iso,
                                 ],
                             )
-                            # Restrict newly imported workspaces to admin_group until curated.
-                            conn.execute(
-                                "INSERT INTO user_data.portal_permissions VALUES ('workspace', ?, 'admin_group', 'ADMIN') ON CONFLICT DO NOTHING",
-                                [ws_id],
-                            )
+                            # Restrict newly imported workspaces to configured admin groups until curated.
+                            for grp in admin_groups:
+                                conn.execute(
+                                    "INSERT INTO user_data.portal_permissions VALUES ('workspace', ?, ?, 'ADMIN') ON CONFLICT DO NOTHING",
+                                    [ws_id, grp],
+                                )
                         ws_updated += 1
 
                         rpt_resp = await client.get(
@@ -135,10 +137,11 @@ async def run_powerbi_sync(actor_email: str) -> dict[str, Any]:
                                         """,
                                         [db_id, ws_id, r_name, f"Power BI report synced from {name}.", r_guid, r_url, actor_email, now_iso, now_iso, now_iso],
                                     )
-                                    conn.execute(
-                                        "INSERT INTO user_data.portal_permissions VALUES ('dashboard', ?, 'admin_group', 'ADMIN') ON CONFLICT DO NOTHING",
-                                        [db_id],
-                                    )
+                                    for grp in admin_groups:
+                                        conn.execute(
+                                            "INSERT INTO user_data.portal_permissions VALUES ('dashboard', ?, ?, 'ADMIN') ON CONFLICT DO NOTHING",
+                                            [db_id, grp],
+                                        )
                                 db_updated += 1
 
                 return {
