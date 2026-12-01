@@ -1,6 +1,9 @@
 /** Supported UI language codes. */
 export type Locale = "en" | "fr";
 
+/** Supported color theme modes. */
+export type ThemeMode = "system" | "light" | "dark";
+
 /** Top-level portal navigation views. */
 export type PortalTab = "overview" | "workspaces" | "search" | "assistant" | "admin";
 
@@ -16,6 +19,7 @@ export interface UserProfile {
   is_admin: boolean;
   is_editor: boolean;
   is_simulating: boolean;
+  roles?: string[];
 }
 
 /** Development/preview persona available when mock authentication is enabled. */
@@ -175,6 +179,44 @@ export interface BootstrapResponse {
     last_synced: string;
   };
   available_groups: string[];
+  theme_mode?: ThemeMode | null;
+}
+
+/** Public active company brand profile returned by `/api/v1/brand/active`. */
+export interface BrandProfile {
+  version: number;
+  company_name: string;
+  logo_url: string;
+  logo_alt_en: string;
+  logo_alt_fr: string;
+  default_theme_mode: ThemeMode;
+  light_tokens: Record<string, string>;
+  dark_tokens: Record<string, string>;
+  published_by: string;
+  published_at: string;
+}
+
+/** Versioned company brand profile item returned by `/api/v1/admin/brand/profiles`. */
+export interface BrandVersion extends BrandProfile {
+  is_active: boolean;
+}
+
+/** Single WCAG 2.1 AA contrast check outcome. */
+export interface ContrastCheck {
+  mode: string;
+  pair: string;
+  fg: string;
+  bg: string;
+  ratio: number;
+  required: number;
+  passed: boolean;
+}
+
+/** Preview validation response from `/api/v1/admin/brand/preview`. */
+export interface BrandPreviewResponse {
+  valid: boolean;
+  contrast_checks: ContrastCheck[];
+  profile: BrandProfile;
 }
 
 /** Combined search response spanning workspaces, dashboards, and Data Dictionary tables. */

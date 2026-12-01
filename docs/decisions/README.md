@@ -10,3 +10,5 @@ This directory records the key architectural decisions made for **Data Portal**,
 | [ADR-004](./ADR-004-custom-react-spa-and-editorial-design-system.md) | Custom React/TypeScript SPA, Offline Builder & Editorial Design System | Accepted | Frontend |
 | [ADR-005](./ADR-005-outbox-pending-sync-for-databricks.md) | Transactional Outbox (`pending_sync`) Queue for Databricks Utilization Write-Back | Accepted | Telemetry & Sync |
 | [ADR-006](./ADR-006-bilingual-en-fr-and-wcag-aa-accessibility.md) | Bilingual EN/FR Localization & WCAG 2.1 AA Accessibility | Accepted | UX & Accessibility |
+| [ADR-007](./ADR-007-production-entra-sso-and-oidc-gateway.md) | Production Entra SSO, Session Isolation & OIDC Gateway Hardening | Accepted | Security & Identity |
+| [ADR-008](./ADR-008-company-branding-and-admin-api.md) | Versioned Company Branding, Dark Mode & Scoped Admin API | Accepted | Governance & UX |

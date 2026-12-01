@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { safeHref } from "../api";
-import { formatTableTitle, t } from "../i18n";
+import { formatDomain, formatNumber, formatTableTitle, t } from "../i18n";
 import type {
   DashboardOut,
   DictionaryTableSummary,
@@ -31,10 +31,10 @@ export interface UnifiedSearchProps {
 }
 
 const SAMPLE_TOPICS = [
-  { label: "Grants", query: "grant" },
-  { label: "Encumbrances", query: "encumbrance" },
-  { label: "Compensation", query: "compensation" },
-  { label: "Cloud & ETL", query: "cloud" },
+  { key: "search.topic_grants", query: "grant" },
+  { key: "search.topic_encumbrances", query: "encumbrance" },
+  { key: "search.topic_compensation", query: "compensation" },
+  { key: "search.topic_cloud", query: "cloud" },
 ];
 
 /**
@@ -81,11 +81,11 @@ export function UnifiedSearch({
   const visibleCount = workspaces.length + dashboards.length + tables.length;
 
   return (
-    <section aria-label="Unified search">
+    <section aria-label={t(locale, "a11y.unified_search_section")}>
       <div className="section-header">
         <div>
           <div className="eyebrow" style={{ marginBottom: 4 }}>
-            § Search reports &amp; definitions
+            {t(locale, "search.eyebrow")}
           </div>
           <h1 className="h2" style={{ margin: 0, fontSize: 36 }}>
             {t(locale, "nav.search")}
@@ -105,7 +105,7 @@ export function UnifiedSearch({
             type="checkbox"
             checked={includeDiscoverable}
             onChange={(e) => onToggleDiscoverable(e.target.checked)}
-            style={{ accentColor: "#B8362A" }}
+            style={{ accentColor: "var(--accent)" }}
           />
           <span>{t(locale, "workspaces.show_discoverable")}</span>
         </label>
@@ -118,12 +118,12 @@ export function UnifiedSearch({
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           placeholder={t(locale, "search.placeholder")}
-          aria-label="Unified search query"
+          aria-label={t(locale, "a11y.unified_search_label")}
           aria-keyshortcuts="Meta+k Control+k"
         />
         <span className="kbd-hint" aria-hidden="true">⌘K</span>
         <button type="submit" className="btn sm" disabled={loading || !query.trim()}>
-          {loading ? "..." : t(locale, "search.submit")}
+          {loading ? t(locale, "search.submitting") : t(locale, "search.submit")}
         </button>
       </form>
 
@@ -151,7 +151,7 @@ export function UnifiedSearch({
         ))}
 
         <span className="meta" style={{ marginLeft: 8 }}>
-          Try:
+          {t(locale, "search.try_label")}
         </span>
         {SAMPLE_TOPICS.map((sample) => (
           <button
@@ -163,7 +163,7 @@ export function UnifiedSearch({
               onRunSearch(sample.query);
             }}
           >
-            <span>{sample.label}</span>
+            <span>{t(locale, sample.key)}</span>
           </button>
         ))}
       </div>
@@ -174,7 +174,10 @@ export function UnifiedSearch({
           : results
           ? visibleCount === 0
             ? t(locale, "a11y.search_results_none")
-            : `${visibleCount} results found for ${results.query}`
+            : t(locale, visibleCount === 1 ? "search.results_live_one" : "search.results_live_many", {
+                count: formatNumber(locale, visibleCount),
+                query: results.query,
+              })
           : ""}
       </div>
 
@@ -201,7 +204,7 @@ export function UnifiedSearch({
             {dashboards.length > 0 ? (
               <div>
                 <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-                  Power BI dashboards ({dashboards.length})
+                  {t(locale, "search.dashboards_heading", { count: formatNumber(locale, dashboards.length) })}
                 </h2>
                 <div className="card-grid">
                   {dashboards.map((d) => (
@@ -217,7 +220,7 @@ export function UnifiedSearch({
                           marginBottom: 8,
                         }}
                       >
-                        <span className="eyebrow">{d.domain}</span>
+                        <span className="eyebrow">{formatDomain(locale, d.domain)}</span>
                         <span className={`badge ${d.has_access ? "granted" : "restricted"}`}>
                           <Icon name={d.has_access ? "check" : "lock"} size={11} />
                           <span>
@@ -263,7 +266,7 @@ export function UnifiedSearch({
             {workspaces.length > 0 ? (
               <div>
                 <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-                  Workspaces ({workspaces.length})
+                  {t(locale, "search.workspaces_heading", { count: formatNumber(locale, workspaces.length) })}
                 </h2>
                 <div className="card-grid">
                   {workspaces.map((w) => (
@@ -276,7 +279,7 @@ export function UnifiedSearch({
                           marginBottom: 8,
                         }}
                       >
-                        <span className="eyebrow">{w.domain}</span>
+                        <span className="eyebrow">{formatDomain(locale, w.domain)}</span>
                         <span className={`badge ${w.has_access ? "granted" : "restricted"}`}>
                           {w.has_access
                             ? t(locale, "workspaces.granted")
@@ -296,7 +299,7 @@ export function UnifiedSearch({
                           onClick={() => onOpenWorkspace(w)}
                         >
                           <Icon name="external" size={13} />
-                          <span>Open workspace</span>
+                          <span>{t(locale, "workspaces.open_workspace")}</span>
                         </button>
                       ) : (
                         <button
@@ -317,19 +320,17 @@ export function UnifiedSearch({
             {tables.length > 0 ? (
               <div>
                 <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-                  Verified dataset definitions via Data Dictionary ({tables.length})
+                  {t(locale, "search.datasets_heading", { count: formatNumber(locale, tables.length) })}
                 </h2>
                 <table className="editorial-table">
-                  <caption className="sr-only">
-                    Verified dataset definitions matching search query
-                  </caption>
+                  <caption className="sr-only">{t(locale, "search.datasets_caption")}</caption>
                   <thead>
                     <tr>
-                      <th scope="col">Dataset</th>
-                      <th scope="col">Description</th>
-                      <th scope="col">Domain</th>
-                      <th scope="col">Quality</th>
-                      <th scope="col">Action</th>
+                      <th scope="col">{t(locale, "search.col_dataset")}</th>
+                      <th scope="col">{t(locale, "search.col_description")}</th>
+                      <th scope="col">{t(locale, "search.col_domain")}</th>
+                      <th scope="col">{t(locale, "search.col_quality")}</th>
+                      <th scope="col">{t(locale, "search.col_action")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -344,7 +345,7 @@ export function UnifiedSearch({
                           </div>
                         </td>
                         <td>{tbl.table_description || "—"}</td>
-                        <td>{tbl.domain || tbl.schema_name}</td>
+                        <td>{formatDomain(locale, tbl.domain || tbl.schema_name)}</td>
                         <td>
                           <span className="badge granted">
                             {tbl.dq_score && tbl.dq_status
@@ -360,7 +361,7 @@ export function UnifiedSearch({
                               onClick={() => onInspectTable(tbl.full_name)}
                             >
                               <Icon name="book" size={12} />
-                              <span>Definition</span>
+                              <span>{t(locale, "search.definition_btn")}</span>
                             </button>
                             {safeHref(`${ddHandoffUrl || `${ddAppUrl}/`}?table=${encodeURIComponent(tbl.full_name)}`) ? (
                               <a
@@ -368,7 +369,10 @@ export function UnifiedSearch({
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="btn sm ghost"
-                                aria-label={`Open ${formatTableTitle(tbl.full_name)} in Data Dictionary (${t(locale, "a11y.opens_new_tab")})`}
+                                aria-label={t(locale, "search.open_in_dictionary_aria", {
+                                  name: formatTableTitle(tbl.full_name),
+                                  opens: t(locale, "a11y.opens_new_tab"),
+                                })}
                               >
                                 <Icon name="external" size={12} />
                               </a>
@@ -386,7 +390,7 @@ export function UnifiedSearch({
       ) : (
         <div className="card-rule">
           <p className="p" style={{ color: "var(--ink-60)", margin: 0 }}>
-            Enter a business term, Power BI report title, or metric name above to search across your dashboards and verified Data Dictionary definitions together.
+            {t(locale, "search.initial_prompt")}
           </p>
         </div>
       )}

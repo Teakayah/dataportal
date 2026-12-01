@@ -1,14 +1,17 @@
 import React, { useState } from "react";
+import { formatDomain, formatNumber, t, translateApiError } from "../i18n";
 import type {
   AccessRequestOut,
   AnnouncementOut,
   DashboardOut,
+  Locale,
   WorkspaceOut,
 } from "../types";
 import { Icon } from "./Icon";
 
 /** Props for the {@link AdminCatalog} stewardship catalog and access-request manager. */
 export interface AdminCatalogProps {
+  locale: Locale;
   workspaces: WorkspaceOut[];
   dashboards: DashboardOut[];
   announcements: AnnouncementOut[];
@@ -45,6 +48,7 @@ export interface AdminCatalogProps {
  * conditional access requests, catalog notices, and manual Power BI sync.
  */
 export function AdminCatalog({
+  locale,
   workspaces,
   dashboards,
   announcements,
@@ -97,10 +101,15 @@ export function AdminCatalog({
     try {
       const res = await onTriggerPbiSync();
       setStatusMsg(
-        `Power BI sync (${res.sync_mode}): ${res.workspaces_checked} workspaces, ${res.dashboards_updated} dashboards reconciled at ${res.timestamp}.`
+        t(locale, "admin.pbi_sync_done", {
+          mode: res.sync_mode,
+          workspaces: formatNumber(locale, res.workspaces_checked),
+          dashboards: formatNumber(locale, res.dashboards_updated),
+          timestamp: res.timestamp,
+        })
       );
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Power BI sync failed.");
+      setStatusMsg(translateApiError(locale, err, "admin.pbi_sync_failed"));
     }
   };
 
@@ -118,9 +127,9 @@ export function AdminCatalog({
       });
       setWsName("");
       setWsDesc("");
-      setStatusMsg("Workspace saved and permissions indexed.");
+      setStatusMsg(t(locale, "admin.workspace_saved"));
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to save workspace.");
+      setStatusMsg(translateApiError(locale, err, "admin.workspace_save_failed"));
     }
   };
 
@@ -142,9 +151,9 @@ export function AdminCatalog({
       });
       setDbName("");
       setDbDesc("");
-      setStatusMsg("Dashboard published to catalog.");
+      setStatusMsg(t(locale, "admin.dashboard_published"));
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to save dashboard.");
+      setStatusMsg(translateApiError(locale, err, "admin.dashboard_save_failed"));
     }
   };
 
@@ -159,17 +168,18 @@ export function AdminCatalog({
       });
       setAnnTitle("");
       setAnnBody("");
-      setStatusMsg("Announcement published.");
+      setStatusMsg(t(locale, "admin.notice_published"));
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to create announcement.");
+      setStatusMsg(translateApiError(locale, err, "admin.notice_failed"));
     }
   };
 
+  const pendingReqCount = accessRequests.filter((r) => r.status === "pending").length;
   const tabs = [
-    ["dashboards", `Dashboards (${dashboards.length})`],
-    ["workspaces", `Workspaces (${workspaces.length})`],
-    ["requests", `Access requests (${accessRequests.filter((r) => r.status === "pending").length})`],
-    ["announcements", `Notices (${announcements.length})`],
+    ["dashboards", t(locale, "admin.tab_dashboards", { count: formatNumber(locale, dashboards.length) })],
+    ["workspaces", t(locale, "admin.tab_workspaces", { count: formatNumber(locale, workspaces.length) })],
+    ["requests", t(locale, "admin.tab_requests", { count: formatNumber(locale, pendingReqCount) })],
+    ["announcements", t(locale, "admin.tab_notices", { count: formatNumber(locale, announcements.length) })],
   ] as const;
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -191,7 +201,7 @@ export function AdminCatalog({
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
         <div
           role="tablist"
-          aria-label="Catalog management sections"
+          aria-label={t(locale, "a11y.catalog_tabs")}
           style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
         >
           {tabs.map(([id, label], idx) => (
@@ -214,7 +224,7 @@ export function AdminCatalog({
 
         <button type="button" className="btn sec sm" onClick={runPbiSync}>
           <Icon name="refresh" size={13} />
-          <span>Run Power BI sync</span>
+          <span>{t(locale, "admin.run_pbi_sync")}</span>
         </button>
       </div>
 
@@ -235,16 +245,16 @@ export function AdminCatalog({
         >
           <div className="card-surface">
             <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-              Registered Power BI dashboards
+              {t(locale, "admin.dashboards_registered")}
             </h2>
             <table className="editorial-table">
-              <caption className="sr-only">Registered Power BI dashboards and Entra group access</caption>
+              <caption className="sr-only">{t(locale, "admin.dashboards_caption")}</caption>
               <thead>
                 <tr>
-                  <th scope="col">Report</th>
-                  <th scope="col">Workspace</th>
-                  <th scope="col">Entra groups</th>
-                  <th scope="col">Action</th>
+                  <th scope="col">{t(locale, "admin.col_report")}</th>
+                  <th scope="col">{t(locale, "admin.col_workspace")}</th>
+                  <th scope="col">{t(locale, "admin.col_groups")}</th>
+                  <th scope="col">{t(locale, "admin.col_action")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -253,7 +263,7 @@ export function AdminCatalog({
                     <td>
                       <div style={{ fontWeight: 600 }}>{d.name}</div>
                       <div className="mono" style={{ fontSize: 11, color: "var(--ink-40)" }}>
-                        {d.linked_tables.join(", ") || "No linked tables"}
+                        {d.linked_tables.join(", ") || t(locale, "admin.no_linked_tables")}
                       </div>
                     </td>
                     <td>{d.workspace_name || d.workspace_id}</td>
@@ -265,9 +275,9 @@ export function AdminCatalog({
                         type="button"
                         className="btn ghost sm"
                         onClick={() => onDeleteDashboard(d.dashboard_id)}
-                        aria-label={`Delete ${d.name}`}
+                        aria-label={t(locale, "admin.delete_item", { name: d.name })}
                       >
-                        <Icon name="trash" size={14} color="#B8362A" />
+                        <Icon name="trash" size={14} color="var(--accent)" />
                       </button>
                     </td>
                   </tr>
@@ -277,13 +287,13 @@ export function AdminCatalog({
           </div>
 
           <form onSubmit={handleAddDashboard} className="card-surface featured" style={{ display: "grid", gap: 12 }}>
-            <h2 className="eyebrow" style={{ margin: 0 }}>Add Power BI dashboard</h2>
+            <h2 className="eyebrow" style={{ margin: 0 }}>{t(locale, "admin.add_dashboard")}</h2>
             <div>
-              <label htmlFor="db-name" className="field-label">Dashboard name</label>
+              <label htmlFor="db-name" className="field-label">{t(locale, "admin.db_name")}</label>
               <input id="db-name" className="input" required value={dbName} onChange={(e) => setDbName(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="db-workspace" className="field-label">Workspace</label>
+              <label htmlFor="db-workspace" className="field-label">{t(locale, "admin.db_workspace")}</label>
               <select id="db-workspace" className="select" value={dbWsId} onChange={(e) => setDbWsId(e.target.value)}>
                 {workspaces.map((w) => (
                   <option key={w.workspace_id} value={w.workspace_id}>
@@ -294,24 +304,24 @@ export function AdminCatalog({
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <div>
-                <label htmlFor="db-domain" className="field-label">Domain</label>
+                <label htmlFor="db-domain" className="field-label">{t(locale, "admin.db_domain")}</label>
                 <input id="db-domain" className="input" required value={dbDomain} onChange={(e) => setDbDomain(e.target.value)} />
               </div>
               <div>
-                <label htmlFor="db-steward" className="field-label">Steward email</label>
+                <label htmlFor="db-steward" className="field-label">{t(locale, "admin.db_steward")}</label>
                 <input id="db-steward" type="email" className="input" required value={dbSteward} onChange={(e) => setDbSteward(e.target.value)} />
               </div>
             </div>
             <div>
-              <label htmlFor="db-desc" className="field-label">Description</label>
+              <label htmlFor="db-desc" className="field-label">{t(locale, "admin.db_desc")}</label>
               <textarea id="db-desc" className="textarea" rows={2} required value={dbDesc} onChange={(e) => setDbDesc(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="db-url" className="field-label">Power BI URL</label>
+              <label htmlFor="db-url" className="field-label">{t(locale, "admin.db_url")}</label>
               <input id="db-url" type="url" className="input" required value={dbUrl} onChange={(e) => setDbUrl(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="db-groups" className="field-label">Entra security groups (comma-separated)</label>
+              <label htmlFor="db-groups" className="field-label">{t(locale, "admin.db_groups")}</label>
               <input
                 id="db-groups"
                 className="input mono"
@@ -321,16 +331,16 @@ export function AdminCatalog({
               />
             </div>
             <div>
-              <label htmlFor="db-tables" className="field-label">Linked Unity Catalog tables (comma-separated)</label>
+              <label htmlFor="db-tables" className="field-label">{t(locale, "admin.db_tables")}</label>
               <input id="db-tables" className="input mono" value={dbTables} onChange={(e) => setDbTables(e.target.value)} />
             </div>
             <label htmlFor="db-featured" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
               <input id="db-featured" type="checkbox" checked={dbFeatured} onChange={(e) => setDbFeatured(e.target.checked)} />
-              <span>Feature on Overview page</span>
+              <span>{t(locale, "admin.db_featured")}</span>
             </label>
             <button type="submit" className="btn accent">
               <Icon name="plus" size={15} />
-              <span>Publish dashboard</span>
+              <span>{t(locale, "admin.publish_dashboard")}</span>
             </button>
           </form>
         </div>
@@ -345,16 +355,16 @@ export function AdminCatalog({
         >
           <div className="card-surface">
             <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-              Registered Power BI workspaces
+              {t(locale, "admin.workspaces_registered")}
             </h2>
             <table className="editorial-table">
-              <caption className="sr-only">Registered Power BI workspaces and Entra group access</caption>
+              <caption className="sr-only">{t(locale, "admin.workspaces_caption")}</caption>
               <thead>
                 <tr>
-                  <th scope="col">Workspace</th>
-                  <th scope="col">Domain</th>
-                  <th scope="col">Entra groups</th>
-                  <th scope="col">Action</th>
+                  <th scope="col">{t(locale, "admin.col_workspace")}</th>
+                  <th scope="col">{t(locale, "admin.col_domain")}</th>
+                  <th scope="col">{t(locale, "admin.col_groups")}</th>
+                  <th scope="col">{t(locale, "admin.col_action")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -364,7 +374,7 @@ export function AdminCatalog({
                       <strong>{w.name}</strong>
                       <div className="meta mono">{w.steward_email}</div>
                     </td>
-                    <td>{w.domain}</td>
+                    <td>{formatDomain(locale, w.domain)}</td>
                     <td className="mono" style={{ fontSize: 11 }}>
                       {w.required_groups.join(", ")}
                     </td>
@@ -373,9 +383,9 @@ export function AdminCatalog({
                         type="button"
                         className="btn ghost sm"
                         onClick={() => onDeleteWorkspace(w.workspace_id)}
-                        aria-label={`Delete ${w.name}`}
+                        aria-label={t(locale, "admin.delete_item", { name: w.name })}
                       >
-                        <Icon name="trash" size={14} color="#B8362A" />
+                        <Icon name="trash" size={14} color="var(--accent)" />
                       </button>
                     </td>
                   </tr>
@@ -385,31 +395,31 @@ export function AdminCatalog({
           </div>
 
           <form onSubmit={handleAddWorkspace} className="card-surface featured" style={{ display: "grid", gap: 12 }}>
-            <h2 className="eyebrow" style={{ margin: 0 }}>Register Power BI workspace</h2>
+            <h2 className="eyebrow" style={{ margin: 0 }}>{t(locale, "admin.add_workspace")}</h2>
             <div>
-              <label htmlFor="ws-name" className="field-label">Workspace name</label>
+              <label htmlFor="ws-name" className="field-label">{t(locale, "admin.ws_name")}</label>
               <input id="ws-name" className="input" required value={wsName} onChange={(e) => setWsName(e.target.value)} />
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <div>
-                <label htmlFor="ws-domain" className="field-label">Domain</label>
+                <label htmlFor="ws-domain" className="field-label">{t(locale, "admin.db_domain")}</label>
                 <input id="ws-domain" className="input" required value={wsDomain} onChange={(e) => setWsDomain(e.target.value)} />
               </div>
               <div>
-                <label htmlFor="ws-steward" className="field-label">Steward email</label>
+                <label htmlFor="ws-steward" className="field-label">{t(locale, "admin.db_steward")}</label>
                 <input id="ws-steward" type="email" className="input" required value={wsSteward} onChange={(e) => setWsSteward(e.target.value)} />
               </div>
             </div>
             <div>
-              <label htmlFor="ws-desc" className="field-label">Description</label>
+              <label htmlFor="ws-desc" className="field-label">{t(locale, "admin.db_desc")}</label>
               <textarea id="ws-desc" className="textarea" rows={2} required value={wsDesc} onChange={(e) => setWsDesc(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="ws-url" className="field-label">Workspace URL</label>
+              <label htmlFor="ws-url" className="field-label">{t(locale, "admin.ws_url")}</label>
               <input id="ws-url" type="url" className="input" required value={wsUrl} onChange={(e) => setWsUrl(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="ws-groups" className="field-label">Entra groups (comma-separated)</label>
+              <label htmlFor="ws-groups" className="field-label">{t(locale, "admin.ws_groups")}</label>
               <input id="ws-groups" className="input mono" required value={wsGroups} onChange={(e) => setWsGroups(e.target.value)} />
             </div>
             <label htmlFor="ws-discoverable" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
@@ -419,11 +429,11 @@ export function AdminCatalog({
                 checked={wsDiscoverable}
                 onChange={(e) => setWsDiscoverable(e.target.checked)}
               />
-              <span>Allow unauthorized users to discover and request access</span>
+              <span>{t(locale, "admin.ws_discoverable")}</span>
             </label>
             <button type="submit" className="btn accent">
               <Icon name="plus" size={15} />
-              <span>Save workspace</span>
+              <span>{t(locale, "admin.save_workspace")}</span>
             </button>
           </form>
         </div>
@@ -437,17 +447,17 @@ export function AdminCatalog({
           className="card-surface"
         >
           <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-            Conditional access requests
+            {t(locale, "admin.requests_title")}
           </h2>
           <table className="editorial-table">
-            <caption className="sr-only">Pending and resolved conditional access requests</caption>
+            <caption className="sr-only">{t(locale, "admin.requests_caption")}</caption>
             <thead>
               <tr>
-                <th scope="col">Requester</th>
-                <th scope="col">Asset</th>
-                <th scope="col">Justification</th>
-                <th scope="col">Status</th>
-                <th scope="col">Grant group / Decision</th>
+                <th scope="col">{t(locale, "admin.col_requester")}</th>
+                <th scope="col">{t(locale, "admin.col_asset")}</th>
+                <th scope="col">{t(locale, "admin.col_justification")}</th>
+                <th scope="col">{t(locale, "admin.col_status")}</th>
+                <th scope="col">{t(locale, "admin.col_decision")}</th>
               </tr>
             </thead>
             <tbody>
@@ -462,13 +472,13 @@ export function AdminCatalog({
                   <td>
                     <div>{req.asset_name}</div>
                     <div className="mono" style={{ fontSize: 11, color: "var(--ink-40)" }}>
-                      {req.asset_type}: {req.asset_id}
+                      {t(locale, `shelf.asset.${req.asset_type}`)}: {req.asset_id}
                     </div>
                   </td>
                   <td style={{ maxWidth: 260 }}>{req.justification}</td>
                   <td>
                     <span className={`badge ${req.status === "approved" ? "granted" : req.status === "pending" ? "restricted" : "accent"}`}>
-                      {req.status}
+                      {t(locale, `admin.status_${req.status}`)}
                     </span>
                   </td>
                   <td>
@@ -477,8 +487,11 @@ export function AdminCatalog({
                         <input
                           className="input mono"
                           style={{ width: 130, padding: "4px 8px", fontSize: 12 }}
-                          placeholder="Optional group"
-                          aria-label={`Optional Entra group to grant for ${req.user_name} (${req.asset_name})`}
+                          placeholder={t(locale, "admin.optional_group")}
+                          aria-label={t(locale, "admin.optional_group_aria", {
+                            user: req.user_name,
+                            asset: req.asset_name,
+                          })}
                           value={grantGroupsByReq[req.request_id] || ""}
                           onChange={(e) =>
                             setGrantGroupsByReq({
@@ -498,14 +511,14 @@ export function AdminCatalog({
                             )
                           }
                         >
-                          Approve
+                          {t(locale, "admin.approve")}
                         </button>
                         <button
                           type="button"
                           className="btn sm sec"
                           onClick={() => onResolveRequest(req.request_id, "rejected")}
                         >
-                          Reject
+                          {t(locale, "admin.reject")}
                         </button>
                       </div>
                     ) : (
@@ -530,28 +543,28 @@ export function AdminCatalog({
         >
           <div className="card-surface">
             <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-              Active catalog notices
+              {t(locale, "admin.notices_title")}
             </h2>
             <div style={{ display: "grid", gap: 12 }}>
               {announcements.map((a) => (
                 <div key={a.announcement_id} className="card-rule" style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
                   <div>
-                    <div className="eyebrow">{a.category}</div>
+                    <div className="eyebrow">{t(locale, `admin.cat_${a.category}`)}</div>
                     <strong>{a.title}</strong>
                     <p className="p-small" style={{ margin: "4px 0" }}>
                       {a.body}
                     </p>
                     <div className="mono" style={{ fontSize: 11, color: "var(--ink-40)" }}>
-                      Target: {a.target_groups.join(", ")}
+                      {t(locale, "admin.target_prefix", { groups: a.target_groups.join(", ") })}
                     </div>
                   </div>
                   <button
                     type="button"
                     className="btn ghost sm"
-                    aria-label={`Delete announcement ${a.title}`}
+                    aria-label={t(locale, "admin.delete_item", { name: a.title })}
                     onClick={() => onDeleteAnnouncement(a.announcement_id)}
                   >
-                    <Icon name="trash" size={14} color="#B8362A" />
+                    <Icon name="trash" size={14} color="var(--accent)" />
                   </button>
                 </div>
               ))}
@@ -559,30 +572,30 @@ export function AdminCatalog({
           </div>
 
           <form onSubmit={handleAddAnnouncement} className="card-surface featured" style={{ display: "grid", gap: 12 }}>
-            <h2 className="eyebrow" style={{ margin: 0 }}>Post catalog notice</h2>
+            <h2 className="eyebrow" style={{ margin: 0 }}>{t(locale, "admin.post_notice")}</h2>
             <div>
-              <label htmlFor="ann-title" className="field-label">Title</label>
+              <label htmlFor="ann-title" className="field-label">{t(locale, "admin.notice_title")}</label>
               <input id="ann-title" className="input" required value={annTitle} onChange={(e) => setAnnTitle(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="ann-category" className="field-label">Category</label>
+              <label htmlFor="ann-category" className="field-label">{t(locale, "admin.notice_category")}</label>
               <select id="ann-category" className="select" value={annCat} onChange={(e) => setAnnCat(e.target.value)}>
-                <option value="notice">Notice</option>
-                <option value="release">Release</option>
-                <option value="maintenance">Maintenance</option>
+                <option value="notice">{t(locale, "admin.cat_notice")}</option>
+                <option value="release">{t(locale, "admin.cat_release")}</option>
+                <option value="maintenance">{t(locale, "admin.cat_maintenance")}</option>
               </select>
             </div>
             <div>
-              <label htmlFor="ann-body" className="field-label">Body</label>
+              <label htmlFor="ann-body" className="field-label">{t(locale, "admin.notice_body")}</label>
               <textarea id="ann-body" className="textarea" rows={3} required value={annBody} onChange={(e) => setAnnBody(e.target.value)} />
             </div>
             <div>
-              <label htmlFor="ann-groups" className="field-label">Target Entra groups</label>
+              <label htmlFor="ann-groups" className="field-label">{t(locale, "admin.notice_groups")}</label>
               <input id="ann-groups" className="input mono" value={annGroups} onChange={(e) => setAnnGroups(e.target.value)} />
             </div>
             <button type="submit" className="btn accent">
               <Icon name="plus" size={15} />
-              <span>Publish notice</span>
+              <span>{t(locale, "admin.publish_notice")}</span>
             </button>
           </form>
         </div>

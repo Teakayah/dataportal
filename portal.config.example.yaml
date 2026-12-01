@@ -8,6 +8,8 @@
 app:
   # "development" or "production"
   environment: development
+  # Build commit SHA surfaced on /api/v1/admin/status
+  git_sha: unknown
   # Container / uvicorn listening port
   port: 8000
   # Only honored when environment == "development"

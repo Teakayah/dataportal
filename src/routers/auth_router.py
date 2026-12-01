@@ -9,10 +9,10 @@ import logging
 import secrets
 import time
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 
 from src.auth import (
@@ -35,7 +35,7 @@ from src.config import (
     is_mock_auth_enabled,
 )
 from src.models import MockLoginRequest, MockPersona, UserProfile
-from src.services import demo_handoff
+from src.services import demo_handoff, session_store
 from src.services.dd_client import is_valid_table_segment
 from pydantic import BaseModel, Field
 
@@ -45,6 +45,25 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 _OIDC_STATE_COOKIE = "dd_oidc_state"
 _OIDC_STATE_TTL = 300
 _HANDOFF_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_CONSUMED_OIDC_STATES: dict[str, float] = {}
+
+
+def sanitize_return_to(raw: Optional[str]) -> str:
+    """Restrict post-login ``return_to`` redirects strictly to same-origin relative paths."""
+    if not raw or not isinstance(raw, str):
+        return "/"
+    trimmed = raw.strip()
+    if (
+        not trimmed.startswith("/")
+        or trimmed.startswith("//")
+        or "\\" in trimmed
+        or any(ch in trimmed for ch in ("\r", "\n", "\x00"))
+    ):
+        return "/"
+    parsed = urlsplit(trimmed)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return trimmed
 
 
 class DemoHandoffCode(BaseModel):
@@ -128,8 +147,15 @@ async def auth_config(
     oidc_enabled = bool(get_tenant_id() and get_client_id() and get_client_secret())
     user = await try_get_optional_user(request, authorization=authorization)
     old_session = request.cookies.get("dd_portal_session", "")
-    if user and old_session.startswith("mock-") and user.raw_token == old_session and demo_handoff.get_handoff_secret():
-        session = demo_handoff.create_session(old_session.removeprefix("mock-").strip().lower())
+    if (
+        user
+        and (old_session.startswith("mock-") or old_session.startswith(session_store.SESSION_PREFIX))
+        and user.raw_token
+        and user.raw_token.startswith("mock-")
+        and demo_handoff.get_handoff_secret()
+    ):
+        session_store.revoke_session(old_session)
+        session = demo_handoff.create_session(user.raw_token.removeprefix("mock-").strip().lower())
         _issue_session_cookies(response, session, demo_handoff.SESSION_TTL)
     return {
         "environment": get_environment(),
@@ -140,7 +166,7 @@ async def auth_config(
 
 
 @router.get("/login")
-async def login(request: Request):
+async def login(request: Request, return_to: Optional[str] = Query(default=None)):
     """Initiate Entra ID OIDC Authorization Code + PKCE flow with signed state cookie."""
     tenant_id = get_tenant_id()
     client_id = get_client_id()
@@ -156,6 +182,7 @@ async def login(request: Request):
     nonce = secrets.token_urlsafe(32)
     code_verifier = secrets.token_urlsafe(64)
     code_challenge = _b64url(hashlib.sha256(code_verifier.encode("ascii")).digest())
+    safe_return = sanitize_return_to(return_to)
 
     audience = get_api_audience()
     scopes = ["openid", "profile", "email"]
@@ -168,6 +195,7 @@ async def login(request: Request):
             "nonce": nonce,
             "verifier": code_verifier,
             "redirect_uri": redirect_uri,
+            "return_to": safe_return,
             "exp": int(time.time()) + _OIDC_STATE_TTL,
         }
     )
@@ -205,7 +233,7 @@ async def auth_callback(
     state: Optional[str] = None,
     error: Optional[str] = None,
 ):
-    """Handle Entra ID OIDC callback, exchange auth code with PKCE, and issue session cookies."""
+    """Handle Entra ID OIDC callback, exchange auth code with PKCE, and issue isolated session cookies."""
     if error:
         logger.warning("Entra ID OIDC callback returned error: %s", error)
         raise HTTPException(
@@ -235,9 +263,20 @@ async def auth_callback(
             detail="Invalid or expired OIDC login state.",
         ) from exc
 
+    now_ts = time.time()
+    for stale_k in [k for k, exp_ts in _CONSUMED_OIDC_STATES.items() if exp_ts <= now_ts]:
+        _CONSUMED_OIDC_STATES.pop(stale_k, None)
+    if state in _CONSUMED_OIDC_STATES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OIDC login state has already been used.",
+        )
+    _CONSUMED_OIDC_STATES[state] = float(state_payload.get("exp", now_ts + _OIDC_STATE_TTL))
+
     redirect_uri = str(state_payload.get("redirect_uri") or get_redirect_uri() or str(request.url_for("auth_callback")))
     code_verifier = str(state_payload.get("verifier", ""))
     expected_nonce = str(state_payload.get("nonce", ""))
+    return_to = sanitize_return_to(state_payload.get("return_to"))
 
     token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
     try:
@@ -264,30 +303,38 @@ async def auth_callback(
 
     id_token = token_data.get("id_token") if isinstance(token_data, dict) else None
     access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
+    id_user: Optional[AuthenticatedUser] = None
     if id_token:
         try:
-            await validate_token(id_token, audience_override=client_id, expected_nonce=expected_nonce)
+            id_user = await validate_token(id_token, audience_override=client_id, expected_nonce=expected_nonce)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid OIDC ID token.",
             ) from exc
 
-    session_token: Optional[str] = None
+    session_user: Optional[AuthenticatedUser] = None
+    session_raw_token: Optional[str] = None
     for candidate in (access_token, id_token):
         if not candidate:
             continue
         try:
-            await validate_token(candidate)
-            session_token = candidate
+            session_user = await validate_token(candidate)
+            session_raw_token = candidate
             break
         except ValueError:
             continue
 
-    if not session_token:
+    if not session_user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Entra ID response did not include a valid portal session token.",
+        )
+
+    if id_user is not None and id_user.oid != session_user.oid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="OIDC ID token and access token subject mismatch.",
         )
 
     raw_expires = token_data.get("expires_in", 3600)
@@ -296,14 +343,30 @@ async def auth_callback(
     except (TypeError, ValueError):
         max_age = 3600
 
-    response = RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+    # Revoke any previous session before issuing a fresh cryptographic session ID
+    old_cookie = request.cookies.get("dd_portal_session", "")
+    if old_cookie:
+        session_store.revoke_session(old_cookie)
+
+    session_id = session_store.create_session(
+        oid=session_user.oid,
+        email=session_user.email,
+        name=session_user.name,
+        department=session_user.department,
+        groups=session_user.groups,
+        roles=session_user.roles,
+        raw_token=session_raw_token,
+        ttl_seconds=max_age,
+    )
+
+    response = RedirectResponse(url=return_to, status_code=status.HTTP_302_FOUND)
     response.delete_cookie(
         _OIDC_STATE_COOKIE,
         path="/api/v1/auth",
         samesite="lax",
         secure=get_environment() == "production",
     )
-    _issue_session_cookies(response, session_token, max_age=max_age)
+    _issue_session_cookies(response, session_id, max_age=max_age)
     return response
 
 
@@ -345,11 +408,24 @@ async def mock_login(payload: MockLoginRequest, request: Request, response: Resp
         )
     token = f"mock-{persona_id}"
     user = await validate_token(token)
+    old_cookie = request.cookies.get("dd_portal_session", "")
+    if old_cookie:
+        session_store.revoke_session(old_cookie)
     if demo_handoff.get_handoff_secret():
-        demo_handoff.revoke_session(request.cookies.get("dd_portal_session", ""))
+        demo_handoff.revoke_session(old_cookie)
         _issue_session_cookies(response, demo_handoff.create_session(persona_id), demo_handoff.SESSION_TTL)
     else:
-        _issue_session_cookies(response, token)
+        session_id = session_store.create_session(
+            oid=user.oid,
+            email=user.email,
+            name=user.name,
+            department=user.department,
+            groups=user.groups,
+            roles=user.roles,
+            raw_token=token,
+            ttl_seconds=3600,
+        )
+        _issue_session_cookies(response, session_id, max_age=3600)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -359,17 +435,35 @@ async def mock_login(payload: MockLoginRequest, request: Request, response: Resp
 
 @router.post("/logout")
 async def logout(request: Request, response: Response):
-    """Clear the ``dd_portal_session`` and ``dd_csrf_token`` cookies to end the session."""
-    if is_mock_auth_enabled():
-        demo_handoff.revoke_session(request.cookies.get("dd_portal_session", ""))
+    """Revoke server-side session, clear cookies, and return optional Entra RP-initiated logout URL."""
+    old_cookie = request.cookies.get("dd_portal_session", "")
+    if old_cookie:
+        session_store.revoke_session(old_cookie)
+        if is_mock_auth_enabled():
+            demo_handoff.revoke_session(old_cookie)
     _clear_session_cookies(response)
-    return {"status": "signed_out"}
+
+    logout_url: Optional[str] = None
+    tenant_id = get_tenant_id()
+    client_id = get_client_id()
+    if tenant_id and client_id and not is_mock_auth_enabled():
+        redirect_uri = get_redirect_uri()
+        post_logout = "/"
+        if redirect_uri:
+            parsed = urlsplit(redirect_uri)
+            if parsed.scheme in {"http", "https"} and parsed.netloc:
+                post_logout = f"{parsed.scheme}://{parsed.netloc}/"
+        logout_url = (
+            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/logout?"
+            + urlencode({"post_logout_redirect_uri": post_logout})
+        )
+    return {"status": "signed_out", "logout_url": logout_url}
 
 
 @router.get("/demo-handoff")
 async def start_demo_handoff(request: Request, table: str = ""):
     """Redirect a signed-in demo user to Dictionary with a one-time code."""
-    if not demo_handoff.get_handoff_secret():
+    if not is_mock_auth_enabled() or not demo_handoff.get_handoff_secret():
         raise HTTPException(status_code=404)
     user = await try_get_optional_user(request)
     token = user.raw_token if user else None
@@ -394,7 +488,7 @@ async def redeem_demo_handoff(
     x_demo_handoff_key: str = Header(default=""),
 ):
     """Redeem a code over the internal Dictionary-to-Portal connection."""
-    if not demo_handoff.get_handoff_secret():
+    if not is_mock_auth_enabled() or not demo_handoff.get_handoff_secret():
         raise HTTPException(status_code=404)
     record = demo_handoff.redeem(payload.code, x_demo_handoff_key)
     if record is None:
@@ -406,7 +500,7 @@ async def redeem_demo_handoff(
 
 @router.post("/demo-session")
 async def validate_demo_session(payload: DemoSession, response: Response, x_demo_handoff_key: str = Header(default="")):
-    if not demo_handoff.get_handoff_secret():
+    if not is_mock_auth_enabled() or not demo_handoff.get_handoff_secret():
         raise HTTPException(status_code=404)
     if not demo_handoff.trusted_client(x_demo_handoff_key):
         raise HTTPException(status_code=401)
@@ -419,7 +513,7 @@ async def validate_demo_session(payload: DemoSession, response: Response, x_demo
 
 @router.post("/demo-session/logout")
 async def logout_demo_session(payload: DemoSession, response: Response, x_demo_handoff_key: str = Header(default="")):
-    if not demo_handoff.get_handoff_secret():
+    if not is_mock_auth_enabled() or not demo_handoff.get_handoff_secret():
         raise HTTPException(status_code=404)
     if not demo_handoff.trusted_client(x_demo_handoff_key):
         raise HTTPException(status_code=401)

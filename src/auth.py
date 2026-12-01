@@ -24,7 +24,7 @@ from src.config import (
     is_mock_auth_enabled,
 )
 from src.models import MockPersona, UserProfile
-from src.services import demo_handoff
+from src.services import demo_handoff, session_store
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,51 @@ _jwks_fetched_at: float = 0.0
 _jwks_last_forced_refresh: float = 0.0
 _jwks_lock = asyncio.Lock()
 _graph_groups_cache: dict[str, tuple[float, list[str]]] = {}
+
+ALL_ADMIN_ROLES = frozenset(
+    {
+        "operations_viewer",
+        "service_operator",
+        "brand_administrator",
+        "access_approver",
+        "admin",
+    }
+)
+
+MOCK_ROLE_TOKENS: dict[str, dict] = {
+    "ops-viewer": {
+        "id": "ops-viewer",
+        "name": "Operations Viewer",
+        "email": "ops.viewer@research-org.ca",
+        "department": "Platform Operations",
+        "groups": ["all_employees"],
+        "roles": ["operations_viewer"],
+    },
+    "service-operator": {
+        "id": "service-operator",
+        "name": "Service Operator",
+        "email": "service.operator@research-org.ca",
+        "department": "Platform Operations",
+        "groups": ["all_employees"],
+        "roles": ["service_operator"],
+    },
+    "brand-admin": {
+        "id": "brand-admin",
+        "name": "Brand Administrator",
+        "email": "brand.admin@research-org.ca",
+        "department": "Brand & Communications",
+        "groups": ["all_employees"],
+        "roles": ["brand_administrator"],
+    },
+    "access-approver": {
+        "id": "access-approver",
+        "name": "Access Approver",
+        "email": "access.approver@research-org.ca",
+        "department": "Data Stewardship",
+        "groups": ["all_employees"],
+        "roles": ["access_approver"],
+    },
+}
 
 
 MOCK_PERSONAS: dict[str, dict] = {
@@ -107,13 +152,29 @@ class AuthenticatedUser:
     name: str
     department: str
     groups: list[str] = field(default_factory=list)
+    roles: list[str] = field(default_factory=list)
     simulated_groups: Optional[list[str]] = None
     raw_token: Optional[str] = None
 
     @property
     def is_admin(self) -> bool:
-        """Return True when the user's real (non-simulated) groups intersect ``ADMIN_GROUPS``."""
-        return not get_admin_groups().isdisjoint(self.groups)
+        """Return True when the user's real groups intersect ``ADMIN_GROUPS`` or ``admin`` role is present."""
+        return "admin" in self.roles or not get_admin_groups().isdisjoint(self.groups)
+
+    @property
+    def effective_roles(self) -> list[str]:
+        """Return effective administrative roles (``admin`` expands to all scoped roles)."""
+        if self.is_admin:
+            return sorted(ALL_ADMIN_ROLES | set(self.roles))
+        return sorted(set(self.roles))
+
+    @property
+    def primary_admin_role(self) -> str:
+        """Return the caller's primary role label for audit logging."""
+        if self.is_admin:
+            return "admin"
+        eff = self.effective_roles
+        return eff[0] if eff else "user"
 
     @property
     def is_editor(self) -> bool:
@@ -145,6 +206,7 @@ class AuthenticatedUser:
             is_admin=self.is_admin,
             is_editor=self.is_editor,
             is_simulating=self.is_simulating,
+            roles=self.effective_roles,
         )
 
 
@@ -319,6 +381,25 @@ async def validate_token(
         HTTPException: 500 if Entra ID mode is active without ``TENANT_ID`` and
             ``CLIENT_ID``/``API_AUDIENCE`` configured.
     """
+    # Server-side cryptographic session store lookup (isolated per session ID)
+    if token.startswith(session_store.SESSION_PREFIX):
+        rec = session_store.get_session(token)
+        if not rec:
+            raise ValueError("Expired or invalid session")
+        raw_tok = rec.get("raw_token")
+        if isinstance(raw_tok, str) and raw_tok.startswith("mock-") and not is_mock_auth_enabled():
+            session_store.revoke_session(token)
+            raise ValueError("Mock sessions are disabled outside development mode")
+        return AuthenticatedUser(
+            oid=rec["oid"],
+            email=rec["email"],
+            name=rec["name"],
+            department=rec["department"],
+            groups=list(rec["groups"]),
+            roles=list(rec["roles"]),
+            raw_token=raw_tok,
+        )
+
     # Security invariant: mock-* tokens are accepted ONLY when is_mock_auth_enabled() is True
     # (ENVIRONMENT=development AND ENABLE_MOCK_AUTH=true).
     if is_mock_auth_enabled() and token.startswith(demo_handoff.SESSION_PREFIX):
@@ -328,16 +409,28 @@ async def validate_token(
         token = f"mock-{persona_key}"
     if is_mock_auth_enabled() and token.startswith("mock-"):
         persona_key = token[5:].strip().lower()
+        role_mock = MOCK_ROLE_TOKENS.get(persona_key)
+        if role_mock:
+            return AuthenticatedUser(
+                oid=f"mock-oid-{role_mock['id']}",
+                email=role_mock["email"],
+                name=role_mock["name"],
+                department=role_mock["department"],
+                groups=list(role_mock["groups"]),
+                roles=list(role_mock["roles"]),
+                raw_token=token,
+            )
         persona = get_mock_personas().get(persona_key)
         if not persona:
-            # Allow custom dynamic mock-group syntax for unit tests? No, reject unknown personas cleanly
             raise ValueError(f"Unknown mock persona: {persona_key}")
+        roles = ["admin"] if not get_admin_groups().isdisjoint(persona["groups"]) else []
         return AuthenticatedUser(
             oid=f"mock-oid-{persona['id']}",
             email=persona["email"],
             name=persona["name"],
             department=persona["department"],
             groups=list(persona["groups"]),
+            roles=roles,
             raw_token=token,
         )
 
@@ -371,9 +464,14 @@ async def validate_token(
             algorithms=["RS256"],
             audience=audience,
             issuer=issuer,
+            options={"require_exp": True},
         )
     except JWTError as exc:
         raise ValueError("Invalid or expired Entra ID token") from exc
+
+    tid_claim = claims.get("tid")
+    if tid_claim is not None and str(tid_claim).strip() != tenant_id:
+        raise ValueError("Entra ID token tenant mismatch")
 
     if expected_nonce is not None:
         token_nonce = claims.get("nonce")
@@ -386,6 +484,13 @@ async def validate_token(
     email = claims.get("preferred_username") or claims.get("email") or claims.get("upn", "")
     name = claims.get("name") or email or "Authenticated User"
     groups: list[str] = list(claims.get("groups", []))
+    raw_roles = claims.get("roles") or []
+    if isinstance(raw_roles, str):
+        roles = [raw_roles.strip()] if raw_roles.strip() else []
+    elif isinstance(raw_roles, list):
+        roles = [str(r).strip() for r in raw_roles if str(r).strip()]
+    else:
+        roles = []
     # Entra ID omits the `groups` array and sets `_claim_names.groups` when a user belongs to >200 groups.
     if not groups and "groups" in claims.get("_claim_names", {}):
         groups = await _fetch_groups_graph(token, oid)
@@ -396,6 +501,7 @@ async def validate_token(
         name=name,
         department=_infer_department(groups),
         groups=groups,
+        roles=roles,
         raw_token=token,
     )
 
@@ -503,3 +609,22 @@ async def require_admin(
             detail="Administrator role required for this operation.",
         )
     return user
+
+
+def require_admin_role(*allowed_roles: str):
+    """Return a FastAPI dependency requiring any of ``allowed_roles`` (or ``admin`` superset)."""
+    allowed = set(allowed_roles) | {"admin"}
+
+    async def _require_scoped_admin(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> AuthenticatedUser:
+        user = await get_current_user(request=request, authorization=authorization, x_simulate_groups=None)
+        if not (set(user.effective_roles) & allowed):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient administrative role for this operation.",
+            )
+        return user
+
+    return _require_scoped_admin

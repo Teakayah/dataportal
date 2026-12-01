@@ -36,49 +36,72 @@ def _flatten_json(obj: dict, prefix: str = "") -> dict[str, str]:
     return out
 
 
-def _extract_ts_locale_messages(ts_source: str, locale: str) -> dict[str, str]:
-    """Extract key/value string entries for ``locale`` from ``frontend/src/i18n.ts``."""
-    block_match = re.search(
-        rf"\b{locale}:\s*\{{(?P<body>.*?)\n\s*\}},",
-        ts_source,
-        flags=re.DOTALL,
-    )
-    assert block_match, f"Could not find '{locale}: {{ ... }}' block in frontend/src/i18n.ts"
-    body = block_match.group("body")
-    entries = re.findall(
-        r'"([^"]+)"\s*:\s*(?:\n\s*)?"((?:[^"\\]|\\.)*)"',
-        body,
-    )
-    return {k: v for k, v in entries}
+def _extract_generated_locale_messages(ts_source: str, locale: str) -> dict[str, str]:
+    """Extract JSON key/value entries for ``locale`` from ``frontend/src/generated_messages.ts``."""
+    marker = f'"{locale}": {{'
+    start = ts_source.find(marker)
+    assert start != -1, f"Could not find '{marker}' in frontend/src/generated_messages.ts"
+    brace_start = ts_source.index("{", start)
+    depth = 0
+    end = brace_start
+    for idx in range(brace_start, len(ts_source)):
+        ch = ts_source[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = idx + 1
+                break
+    return json.loads(ts_source[brace_start:end])
 
 
 def test_locale_key_parity_across_json_and_typescript():
-    """Verify 100% key parity and non-empty values across ``locale/en.json``, ``locale/fr.json``, and ``i18n.ts``."""
+    """Verify 100% key parity across ``locale/*.json``, ``generated_messages.ts``, and ``i18n.ts``."""
     en_json = _flatten_json(json.loads((ROOT / "locale" / "en.json").read_text(encoding="utf-8")))
     fr_json = _flatten_json(json.loads((ROOT / "locale" / "fr.json").read_text(encoding="utf-8")))
 
     ts_src = (ROOT / "frontend" / "src" / "i18n.ts").read_text(encoding="utf-8")
-    en_ts = _extract_ts_locale_messages(ts_src, "en")
-    fr_ts = _extract_ts_locale_messages(ts_src, "fr")
+    assert "GENERATED_MESSAGES" in ts_src
+    gen_src = (ROOT / "frontend" / "src" / "generated_messages.ts").read_text(encoding="utf-8")
+    en_ts = _extract_generated_locale_messages(gen_src, "en")
+    fr_ts = _extract_generated_locale_messages(gen_src, "fr")
 
     assert set(en_json) == set(fr_json), (
         f"Mismatch between locale/en.json and locale/fr.json: {set(en_json) ^ set(fr_json)}"
     )
-    assert set(en_json) == set(en_ts), (
-        f"Mismatch between locale/en.json and i18n.ts[en]: {set(en_json) ^ set(en_ts)}"
+    assert en_json == en_ts, (
+        f"Mismatch between locale/en.json and generated_messages.ts[en]: {set(en_json) ^ set(en_ts)}"
     )
-    assert set(fr_json) == set(fr_ts), (
-        f"Mismatch between locale/fr.json and i18n.ts[fr]: {set(fr_json) ^ set(fr_ts)}"
+    assert fr_json == fr_ts, (
+        f"Mismatch between locale/fr.json and generated_messages.ts[fr]: {set(fr_json) ^ set(fr_ts)}"
     )
 
     for source_name, mapping in [
         ("locale/en.json", en_json),
         ("locale/fr.json", fr_json),
-        ("i18n.ts[en]", en_ts),
-        ("i18n.ts[fr]", fr_ts),
+        ("generated_messages.ts[en]", en_ts),
+        ("generated_messages.ts[fr]", fr_ts),
     ]:
         empty_keys = [k for k, v in mapping.items() if not v.strip()]
         assert not empty_keys, f"Empty translation values in {source_name}: {empty_keys}"
+
+    # Verify known previously-hardcoded English UI literals do not leak into TSX source files
+    forbidden_literals = [
+        '"Popular topics:"',
+        '"All dashboards"',
+        '"Close table preview"',
+        '"Product overview"',
+        '"Request access"',
+        '"Queue Databricks sync"',
+        '"Company logo"',
+    ]
+    tsx_files = list((ROOT / "frontend" / "src").rglob("*.tsx"))
+    assert tsx_files
+    for tsx_path in tsx_files:
+        text = tsx_path.read_text(encoding="utf-8")
+        for literal in forbidden_literals:
+            assert literal not in text, f"Found hardcoded English literal {literal} in {tsx_path.name}"
 
     expected_a11y_keys = {
         "a11y.skip_to_main",
@@ -96,21 +119,25 @@ def test_locale_key_parity_across_json_and_typescript():
         "a11y.role_preview",
         "a11y.search_results_none",
         "a11y.searching",
+        "theme.aria_group",
     }
     assert expected_a11y_keys <= set(en_json)
 
 
 def test_css_contrast_tokens_and_reduced_motion_rules():
-    """Verify WCAG contrast tokens, focus outlines, skip-link styles, and reduced-motion rules."""
+    """Verify WCAG contrast tokens, dark theme rules, focus outlines, skip-link styles, and reduced-motion rules."""
     tokens_css = (ROOT / "frontend" / "public" / "colors_and_type.css").read_text(encoding="utf-8")
     portal_css = (ROOT / "frontend" / "public" / "portal.css").read_text(encoding="utf-8")
 
     assert "--ink-40:       #6E675C;" in tokens_css
     assert "--border-control: #857D72;" in tokens_css
+    assert ':root[data-theme="dark"]' in tokens_css
+    assert "@media (prefers-color-scheme: dark)" in tokens_css
     assert ":focus-visible" in tokens_css
 
     assert ".skip-link" in portal_css
     assert ".sr-only" in portal_css
+    assert ".theme-switch" in portal_css
     assert ".search-box:focus-within" in portal_css
     assert "@media (prefers-reduced-motion: reduce)" in portal_css
 
@@ -256,7 +283,7 @@ def test_signin_landmarks_skip_link_headings_locale_and_axe(portal_browser):
     page.wait_for_selector("text=Connexion unique (SSO)")
     _assert_zero_axe_violations(page, "SignInView (FR)")
 
-    page.get_by_role("button", name="Toggle language").click()
+    page.get_by_role("button", name="Changer de langue").click()
     assert page.evaluate("() => document.documentElement.lang") == "en"
 
 
@@ -289,7 +316,7 @@ def test_reference_shelf_switches_language_with_the_portal(portal_browser):
     expect(page.get_by_text("Retiré de votre étagère.", exact=True)).to_be_visible()
     expect(french.get_by_role("button", name=re.compile(r"^Épingler ")).first).to_be_visible()
 
-    page.get_by_role("button", name="Toggle language").click()
+    page.get_by_role("button", name="Changer de langue").click()
     expect(english.get_by_text("Pin any Power BI dashboard", exact=False)).to_be_visible()
 
 
@@ -506,3 +533,74 @@ def test_prefers_reduced_motion_css_and_canvas_loop(portal_browser):
     page.wait_for_timeout(150)
     after_stop = page.evaluate("() => window.__rafCount")
     assert after_stop == settled
+
+
+def test_dark_mode_theme_toggle_persistence_and_axe(portal_browser):
+    """Verify Dark/Light/System toggle updates CSS theme, persists preference, and passes WCAG AA."""
+    page, _ = portal_browser
+    page.goto("http://portal.test/", wait_until="networkidle")
+    page.wait_for_selector("text=Sign in with Single Sign-On")
+
+    # Switch SignInView to Dark mode and verify dark surface color + WCAG 2.1 AA contrast
+    page.get_by_role("button", name="Dark", exact=True).click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+    assert page.evaluate("() => getComputedStyle(document.body).backgroundColor") == "rgb(22, 20, 18)"
+    _assert_zero_axe_violations(page, "SignInView (Dark)")
+
+    # Sign in and confirm dark mode remains active + persists to backend / reload
+    page.get_by_role("button", name="Sign in with Single Sign-On").click()
+    page.wait_for_selector("text=Find the right report or metric definition.")
+    assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
+    _assert_zero_axe_violations(page, "Overview (Dark)")
+
+    # Switch to Stewardship -> Company branding in dark mode and verify Axe
+    page.locator(".portal-nav button", has_text="Stewardship").click()
+    page.get_by_role("button", name="Company branding").click()
+    page.wait_for_selector("text=Company branding & WCAG AA contrast")
+    _assert_zero_axe_violations(page, "AdminBranding (Dark)")
+
+    # Switch back to Light and verify persistence in localStorage
+    page.get_by_role("button", name="Light", exact=True).click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
+    assert page.evaluate("() => getComputedStyle(document.body).backgroundColor") == "rgb(250, 247, 240)"
+    assert page.evaluate("() => window.localStorage.getItem('dd_portal_theme_mode')") == "light"
+
+
+def test_french_locale_switching_preserves_state_and_admin_views(portal_browser):
+    """Verify EN -> FR -> EN preserves active tab, search query, filters, and renders French Admin views."""
+    page, _ = portal_browser
+    page.goto("http://portal.test/", wait_until="networkidle")
+    page.get_by_role("button", name="Sign in with Single Sign-On").click()
+    page.wait_for_selector("text=Find the right report or metric definition.")
+
+    # Dashboards tab: apply discoverable checkbox, toggle EN -> FR -> EN, verify state & copy
+    page.locator(".portal-nav button", has_text="Dashboards").click()
+    page.wait_for_selector("text=Dashboards & workspaces")
+    disc_checkbox = page.get_by_label("Include other teams' workspaces to request access")
+    disc_checkbox.check()
+    assert disc_checkbox.is_checked()
+
+    page.get_by_role("button", name="Toggle language").click()
+    page.wait_for_selector("text=Espaces et tableaux de bord")
+    assert page.get_by_label("Inclure les espaces des autres équipes pour demander l'accès").is_checked()
+    expect(page.get_by_text("Popular topics:", exact=False)).to_have_count(0)
+    expect(page.get_by_text("All dashboards", exact=True)).to_have_count(0)
+
+    # Search tab: enter query in FR, switch to EN, verify query preserved and tabs localized
+    page.locator(".portal-nav button", has_text="Recherche").click()
+    search_input = page.locator("input[aria-label='Requête de recherche unifiée']")
+    search_input.fill("budget")
+    page.get_by_role("button", name="Changer de langue").click()
+    page.wait_for_selector("input[aria-label='Unified search query']")
+    assert page.locator("input[aria-label='Unified search query']").input_value() == "budget"
+
+    # Stewardship tabs in French + WCAG AA check
+    page.locator(".portal-nav button", has_text="Stewardship").click()
+    page.get_by_role("button", name="Toggle language").click()
+    page.wait_for_selector("text=Adoption, transitions et couverture de recherche")
+    page.get_by_role("button", name="Catalogue et accès").click()
+    page.wait_for_selector("text=Tableaux de bord Power BI enregistrés")
+    page.get_by_role("button", name="Image de marque").click()
+    page.wait_for_selector("text=Image de marque et contraste WCAG AA")
+    _assert_zero_axe_violations(page, "AdminBranding (FR)")
+    page.get_by_role("button", name="Changer de langue").click()

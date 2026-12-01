@@ -76,11 +76,19 @@ export function BackgroundAnimation() {
 
       ctx.clearRect(0, 0, width, height);
 
+      const isDark =
+        document.documentElement.getAttribute("data-theme") === "dark" ||
+        ((document.documentElement.getAttribute("data-theme") || "system") === "system" &&
+          Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches));
+      const inkRgb = isDark ? "245, 241, 232" : "20, 17, 12";
+      const accentRgb = isDark ? "227, 107, 94" : "184, 54, 42";
+      const ochreRgb = isDark ? "224, 178, 86" : "154, 109, 28";
+
       // 1. Subtle architectural wave ribbons across the upper and mid paper
       const waves = [
-        { baseY: height * 0.22, amp: 26, freq: 0.0026, speed: 0.38, color: "rgba(184, 54, 42, 0.16)", lw: 1.5 },
-        { baseY: height * 0.27, amp: 20, freq: 0.0033, speed: -0.28, color: "rgba(20, 17, 12, 0.09)", lw: 1.1 },
-        { baseY: height * 0.72, amp: 28, freq: 0.0021, speed: 0.24, color: "rgba(154, 109, 28, 0.12)", lw: 1.2 },
+        { baseY: height * 0.22, amp: 26, freq: 0.0026, speed: 0.38, color: `rgba(${accentRgb}, 0.16)`, lw: 1.5 },
+        { baseY: height * 0.27, amp: 20, freq: 0.0033, speed: -0.28, color: `rgba(${inkRgb}, 0.09)`, lw: 1.1 },
+        { baseY: height * 0.72, amp: 28, freq: 0.0021, speed: 0.24, color: `rgba(${ochreRgb}, 0.12)`, lw: 1.2 },
       ];
 
       for (let wIdx = 0; wIdx < waves.length; wIdx++) {
@@ -135,8 +143,8 @@ export function BackgroundAnimation() {
             ctx.moveTo(ax, ay);
             ctx.lineTo(bx, by);
             ctx.strokeStyle = a.accent || b.accent
-              ? `rgba(184, 54, 42, ${alpha.toFixed(3)})`
-              : `rgba(20, 17, 12, ${alpha.toFixed(3)})`;
+              ? `rgba(${accentRgb}, ${alpha.toFixed(3)})`
+              : `rgba(${inkRgb}, ${alpha.toFixed(3)})`;
             ctx.lineWidth = a.accent || b.accent ? 1.05 : 0.75;
             ctx.stroke();
 
@@ -147,7 +155,7 @@ export function BackgroundAnimation() {
               const py = ay + dy * travel;
               ctx.beginPath();
               ctx.arc(px, py, 1.5, 0, Math.PI * 2);
-              ctx.fillStyle = "rgba(184, 54, 42, 0.28)";
+              ctx.fillStyle = `rgba(${accentRgb}, 0.28)`;
               ctx.fill();
             }
           }
@@ -164,7 +172,7 @@ export function BackgroundAnimation() {
         if (n.accent) {
           ctx.beginPath();
           ctx.arc(nx, ny, n.radius + 3.5 + pulse * 3, 0, Math.PI * 2);
-          ctx.strokeStyle = `rgba(184, 54, 42, ${(0.08 + pulse * 0.08).toFixed(3)})`;
+          ctx.strokeStyle = `rgba(${accentRgb}, ${(0.08 + pulse * 0.08).toFixed(3)})`;
           ctx.lineWidth = 1;
           ctx.stroke();
         }
@@ -172,8 +180,8 @@ export function BackgroundAnimation() {
         ctx.beginPath();
         ctx.arc(nx, ny, n.radius, 0, Math.PI * 2);
         ctx.fillStyle = n.accent
-          ? `rgba(184, 54, 42, ${(0.24 + pulse * 0.14).toFixed(3)})`
-          : `rgba(20, 17, 12, ${(0.12 + pulse * 0.07).toFixed(3)})`;
+          ? `rgba(${accentRgb}, ${(0.24 + pulse * 0.14).toFixed(3)})`
+          : `rgba(${inkRgb}, ${(0.12 + pulse * 0.07).toFixed(3)})`;
         ctx.fill();
       }
     };

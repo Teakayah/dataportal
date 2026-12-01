@@ -137,6 +137,7 @@ def build_env_map(cfg: dict[str, Any]) -> dict[str, str]:
     port = int(app.get("port", 8000))
     return {
         "ENVIRONMENT": _clean_str(app.get("environment", "development")) or "development",
+        "GIT_SHA": _clean_str(app.get("git_sha", "unknown")) or "unknown",
         "ENABLE_MOCK_AUTH": _bool_str(app.get("enable_mock_auth", True)),
         "DEMO_DATA": _bool_str(app.get("demo_data", True)),
         "TENANT_ID": _clean_str(auth.get("tenant_id", "")),

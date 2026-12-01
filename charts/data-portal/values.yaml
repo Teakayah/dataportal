@@ -147,6 +147,7 @@ companion:
   ddApiServicePort: 8080
   ddApiAppLabel: dd-api
   ddApiPodSelector: {}
+  adminConsoleAppLabel: admin-console
 
 ingress:
   enabled: true

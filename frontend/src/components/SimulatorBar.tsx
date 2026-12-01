@@ -1,10 +1,11 @@
 import React from "react";
-import { formatGroupName } from "../i18n";
-import type { MockPersona } from "../types";
+import { formatGroupName, formatShelfDepartment, t } from "../i18n";
+import type { Locale, MockPersona } from "../types";
 import { Icon } from "./Icon";
 
 /** Props for the admin {@link SimulatorBar} role-preview strip. */
 export interface SimulatorBarProps {
+  locale: Locale;
   personas: MockPersona[];
   availableGroups: string[];
   simulatedGroups: string[] | null;
@@ -16,6 +17,7 @@ export interface SimulatorBarProps {
  * through another department's Entra group memberships.
  */
 export function SimulatorBar({
+  locale,
   personas,
   availableGroups,
   simulatedGroups,
@@ -39,14 +41,18 @@ export function SimulatorBar({
     simulatedGroups[0] === "all_employees";
 
   return (
-    <section id="role-simulator-bar" className="simulator-bar" aria-label="Role view preview">
+    <section
+      id="role-simulator-bar"
+      className="simulator-bar"
+      aria-label={t(locale, "a11y.role_preview")}
+    >
       <div className="simulator-inner">
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <span className="eyebrow" style={{ color: "var(--accent-ink)" }}>
-            Role preview
+            {t(locale, "simulator.eyebrow")}
           </span>
           <span className="p-small" style={{ margin: 0 }}>
-            View the portal as a colleague from:
+            {t(locale, "simulator.prompt")}
           </span>
           {personas
             .filter((p) => p.id !== "admin")
@@ -63,7 +69,7 @@ export function SimulatorBar({
                   aria-pressed={matches ? "true" : "false"}
                   onClick={() => onApplyGroups([...p.groups])}
                 >
-                  {p.department}
+                  {formatShelfDepartment(locale, p.department)}
                 </button>
               );
             })}
@@ -73,7 +79,7 @@ export function SimulatorBar({
             aria-pressed={isAllEmployeesOnly ? "true" : "false"}
             onClick={() => onApplyGroups(["all_employees"])}
           >
-            All Employees
+            {t(locale, "simulator.all_employees")}
           </button>
         </div>
 
@@ -92,7 +98,7 @@ export function SimulatorBar({
                   style={{ cursor: "pointer" }}
                 >
                   {selected ? <Icon name="check" size={11} /> : null}
-                  <span>{formatGroupName(grp)}</span>
+                  <span>{formatGroupName(locale, grp)}</span>
                 </button>
               );
             })}
@@ -102,7 +108,7 @@ export function SimulatorBar({
               className="btn ghost sm"
               onClick={() => onApplyGroups(null)}
             >
-              Reset view
+              {t(locale, "simulator.reset_view")}
             </button>
           ) : null}
         </div>

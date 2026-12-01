@@ -137,12 +137,21 @@ def test_portal_editorial_ui_end_to_end(live_server: str):
         page.get_by_role("button", name="Find matching resources").click()
         page.wait_for_selector("text=Grant Budget & Encumbrance Variance")
 
-        # Toggle French locale and back to English
+        # Verify dark theme toggle updates data-theme and background
+        page.get_by_role("button", name="Dark").click()
+        page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+        page.get_by_role("button", name="System").click()
+        page.wait_for_function("() => document.documentElement.dataset.theme === 'system'")
+
+        # Toggle French locale and verify active tab + form input preserved across EN -> FR -> EN
         page.get_by_role("button", name="Toggle language").click()
         page.wait_for_selector("text=Où trouver une information ?")
-        page.get_by_role("button", name="Toggle language").click()
+        assert page.locator("#assistant-question").input_value() == "grant budget encumbrance variance"
+        page.get_by_role("button", name="Changer de langue").click()
+        page.wait_for_selector("text=Where are you trying to look?")
+        assert page.locator("#assistant-question").input_value() == "grant budget encumbrance variance"
 
-        # Open Stewardship & Insights (Analytics + Catalog Manager)
+        # Open Stewardship & Insights (Analytics + Catalog Manager + Company Branding)
         page.locator(".portal-nav button", has_text="Stewardship").click()
         page.wait_for_selector("text=Adoption, handoffs & search coverage")
         page.get_by_role("button", name="Queue Databricks sync").click()
@@ -150,6 +159,16 @@ def test_portal_editorial_ui_end_to_end(live_server: str):
 
         page.get_by_role("button", name="Catalog & access manager").click()
         page.wait_for_selector("text=Registered Power BI dashboards")
+
+        page.get_by_role("button", name="Company branding").click()
+        page.wait_for_selector("text=Company branding & WCAG AA contrast")
+
+        # Verify Admin French localization
+        page.get_by_role("button", name="Toggle language").click()
+        page.wait_for_selector("text=Image de marque et contraste WCAG AA")
+        page.get_by_role("button", name="Catalogue et accès").click()
+        page.wait_for_selector("text=Tableaux de bord Power BI enregistrés")
+        page.get_by_role("button", name="Changer de langue").click()
 
         browser.close()
 

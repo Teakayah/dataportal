@@ -22,6 +22,14 @@ spec:
       ports:
         - protocol: TCP
           port: 8000
+    # Internal Admin Console aggregation & scoped admin dispatch
+    - from:
+        - podSelector:
+            matchLabels:
+              app: admin-console
+      ports:
+        - protocol: TCP
+          port: 8000
   egress:
     # Entra ID JWKS/OIDC, Microsoft Graph, Power BI REST API, optional public LLM endpoint.
     # Block RFC1918 cluster/private networks and cloud metadata IP (169.254.169.254/32)

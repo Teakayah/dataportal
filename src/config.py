@@ -23,6 +23,11 @@ def get_environment() -> str:
     return os.getenv("ENVIRONMENT", "development").strip().lower()
 
 
+def get_git_sha() -> str:
+    """Return the build commit SHA from ``GIT_SHA`` (default: ``'unknown'``)."""
+    return os.getenv("GIT_SHA", "unknown").strip() or "unknown"
+
+
 def is_mock_auth_enabled() -> bool:
     """Return whether development mock-persona authentication is enabled.
 

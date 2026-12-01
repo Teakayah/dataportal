@@ -10,11 +10,13 @@ Built with **FastAPI**, **DuckDB**, and **React + TypeScript**, using the editor
 - **Hybrid Power BI Catalog & Unity Catalog Lineage**: Combines curated governance metadata (stewards, linked Unity Catalog tables, domains, featured flags) with optional live Power BI REST API sync (`src/services/pbi_sync.py`) and three-tier Data Dictionary lookup (`src/services/dd_client.py`: `dd-api` HTTP -> shared read-only `dict.duckdb` -> `user_data.demo_uc_*`).
 - **Unified Search (`⌘K` / `Ctrl+K`)**: Single search bar querying authorized Power BI workspaces, dashboards, and Data Dictionary Unity Catalog tables/columns (`GET /api/v1/portal/search`), logging zero-result queries to surface unmet demand.
 - **Interactive "Where do I find X?" Guided Helper**: Three-step guided assistant (`src/services/assistant.py`) matching business questions (with domain synonym expansion and optional LLM summary enrichment) to Power BI dashboards, Unity Catalog tables, and data stewards.
-- **Personal Reference Shelf & Bilingual UI (`EN` / `FR`)**: Per-user pinned Power BI reports, workspaces, and Unity Catalog tables plus recently opened assets (`user_data.portal_preferences`), with live English/French switching and WCAG 2.1 AA accessibility.
-- **Stewardship, Utilization Insights & Databricks Outbox**:
+- **Personal Reference Shelf, Dark/Light/System Mode & Bilingual UI (`EN` / `FR`)**: Per-user pinned Power BI reports, workspaces, and Unity Catalog tables plus recently opened assets (`user_data.portal_preferences`), `System` / `Light` / `Dark` theme persistence (`user_data.user_settings`), and canonical `locale/en.json` + `locale/fr.json` compiled into `frontend/src/generated_messages.ts` with WCAG 2.1 AA accessibility.
+- **Versioned Company Branding (`GET /api/v1/brand/active`)**: Shared organization branding profile (company name, magic-byte-verified PNG/JPEG/WEBP logo upload, light & dark WCAG 2.1 AA contrast-validated color tokens, version history & rollback) published from `AdminBranding.tsx` or the Admin Console.
+- **Scoped Admin API & Stewardship**:
+  - Least-privilege admin roles (`operations_viewer`, `service_operator`, `brand_administrator`, `access_approver`, plus `admin` superset) with standardized `GET /api/v1/admin/status` and `GET /api/v1/admin/audit` endpoints, `X-Correlation-ID` propagation, `X-Target-Environment` `409` mismatch protection, and `Idempotency-Key` deduplication.
   - DAU / WAU / MAU, department breakdown, top opened assets, and zero-result search gaps (`src/services/analytics.py`).
   - No-code Admin Catalog Manager (`AdminCatalog.tsx`) for workspaces, dashboards, Entra group permissions, catalog notices, access request approvals, and Power BI sync.
-  - **Role Preview Simulator (`X-Simulate-Groups`)**: Admin-only live preview of conditional access as any department persona or custom Entra group combination, protected by defense-in-depth (`require_admin` ignores simulation headers; non-admins receive `403`).
+  - **Role Preview Simulator (`X-Simulate-Groups`)**: Admin-only live preview of conditional access as any department persona or custom Entra group combination, protected by defense-in-depth (`require_admin` and `require_admin_role` ignore simulation headers; non-admins receive `403`).
   - **Databricks Outbox & CSV Export**: Enqueues utilization snapshots into `user_data.pending_sync` for `dd-sync-worker` (`data_governance.dictionary_cache.portal_utilization_events`) and streams raw telemetry via `GET /api/v1/admin/analytics/export.csv`.
 
 ## Architecture at a Glance
@@ -50,6 +52,7 @@ Copy `.env.example` to `.env` for local development. All variables are read dyna
 | Variable | Default (`src/config.py` / `.env.example`) | Description |
 | :--- | :--- | :--- |
 | `ENVIRONMENT` | `development` | Runtime mode (`development` or `production`). Enables `Strict-Transport-Security` header in `production`. |
+| `GIT_SHA` | `unknown` | Build commit SHA reported by `GET /api/v1/admin/status`. |
 | `ENABLE_MOCK_AUTH` | `true` | Enables `mock-<persona>` tokens and `/api/v1/auth/{personas,mock-login}` **only** when `ENVIRONMENT=development`. |
 | `DEMO_DATA` | `true` | Enables initial demo dataset seeding (`is_demo_mode()`). When `true` and `portal_workspaces` is empty, seeds demo workspaces, dashboards, UC tables, notices, and events. |
 | `TENANT_ID` | `""` | Microsoft Entra ID tenant ID used for JWKS (`login.microsoftonline.com/{TENANT_ID}/discovery/v2.0/keys`) and issuer validation. |

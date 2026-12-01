@@ -34,9 +34,11 @@
   --forest:       #3F5E3A;  /* success */
   --forest-wash:  #E3E9DE;
   --ochre:        #9A6D1C;  /* warning */
+  --ochre-ink:    #7A5512;  /* warning text >= 4.5:1 on ochre-wash */
   --ochre-wash:   #F0E5CC;
   --deepblue:     #2B4A6B;  /* info */
   --deepblue-wash:#DDE4EC;
+  color-scheme:   light;
 
   /* ---- Typography ----------------------------------------- */
   --font-display: "Fraunces", "Cormorant Garamond", "Times New Roman", serif;
@@ -83,6 +85,59 @@
   --dur-hover:    120ms;
   --dur-state:    180ms;
   --dur-page:     240ms;
+}
+
+:root[data-theme="dark"] {
+  --paper:          #161412;
+  --paper-deep:     #201D19;
+  --paper-ink:      #2D2923;
+  --ink:            #F5F1E8;
+  --ink-90:         #E5DFD3;
+  --ink-80:         #D3CBBF;
+  --ink-60:         #B2A99B;
+  --ink-40:         #9E9587;
+  --ink-20:         #474139;
+  --ink-10:         #332E28;
+  --border-control: #8A8175;
+  --accent:         #E36B5E;
+  --accent-ink:     #F08C81;
+  --accent-wash:    #3B201D;
+  --forest:         #7FB377;
+  --forest-wash:    #1F2E1D;
+  --ochre:          #E0B256;
+  --ochre-ink:      #E0B256;
+  --ochre-wash:     #332917;
+  --deepblue:       #7FA6CC;
+  --deepblue-wash:  #1D2A38;
+  color-scheme:     dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"],
+  :root:not([data-theme]) {
+    --paper:          #161412;
+    --paper-deep:     #201D19;
+    --paper-ink:      #2D2923;
+    --ink:            #F5F1E8;
+    --ink-90:         #E5DFD3;
+    --ink-80:         #D3CBBF;
+    --ink-60:         #B2A99B;
+    --ink-40:         #9E9587;
+    --ink-20:         #474139;
+    --ink-10:         #332E28;
+    --border-control: #8A8175;
+    --accent:         #E36B5E;
+    --accent-ink:     #F08C81;
+    --accent-wash:    #3B201D;
+    --forest:         #7FB377;
+    --forest-wash:    #1F2E1D;
+    --ochre:          #E0B256;
+    --ochre-ink:      #E0B256;
+    --ochre-wash:     #332917;
+    --deepblue:       #7FA6CC;
+    --deepblue-wash:  #1D2A38;
+    color-scheme:     dark;
+  }
 }
 
 /* ============================================================

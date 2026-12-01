@@ -69,6 +69,8 @@ spec:
           env:
             - name: ENVIRONMENT
               value: "production"
+            - name: GIT_SHA
+              value: "${IMAGE_TAG}"
             - name: ENABLE_MOCK_AUTH
               value: "false"
             - name: DEMO_DATA

@@ -7,6 +7,7 @@ ARG PYTHON_IMAGE=python:3.11-slim
 FROM ${NODE_IMAGE} AS frontend-builder
 WORKDIR /app
 COPY frontend ./frontend
+COPY locale ./locale
 COPY scripts ./scripts
 RUN node scripts/build_frontend.mjs
 

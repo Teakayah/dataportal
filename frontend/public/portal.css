@@ -148,6 +148,15 @@ main#main-content:focus {
   animation-duration: 42s;
 }
 
+:root[data-theme="dark"] .bg-contour-line.ink {
+  stroke: rgba(245, 241, 232, 0.08);
+}
+
+:root[data-theme="dark"] .paper-grain::before {
+  opacity: 0.02;
+  mix-blend-mode: screen;
+}
+
 @keyframes floatWash1 {
   0% { transform: translate(0, 0) scale(1); }
   50% { transform: translate(-60px, 45px) scale(1.08); }
@@ -196,7 +205,8 @@ main#main-content:focus {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: rgba(250, 247, 240, 0.9);
+  background: var(--paper);
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--ink-20);
 }
@@ -320,7 +330,8 @@ main#main-content:focus {
   z-index: 1;
   border-top: var(--rule-soft);
   padding: var(--s-24) var(--page-margin);
-  background: rgba(250, 247, 240, 0.92);
+  background: var(--paper);
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
   backdrop-filter: blur(6px);
 }
 
@@ -338,7 +349,8 @@ main#main-content:focus {
 
 /* ---- Landing Hero & Product Pillars ------------------------ */
 .hero-banner {
-  background: rgba(250, 247, 240, 0.84);
+  background: var(--paper);
+  background: color-mix(in srgb, var(--paper) 86%, transparent);
   backdrop-filter: blur(10px);
   border: var(--rule);
   border-top: 2px solid var(--ink);
@@ -365,7 +377,8 @@ main#main-content:focus {
 .pillar-card {
   border: var(--rule);
   border-top: 2px solid var(--ink-20);
-  background: rgba(250, 247, 240, 0.9);
+  background: var(--paper);
+  background: color-mix(in srgb, var(--paper) 90%, transparent);
   backdrop-filter: blur(8px);
   padding: 22px;
   display: flex;
@@ -377,7 +390,8 @@ main#main-content:focus {
 
 .pillar-card:hover {
   border-top-color: var(--accent);
-  background: rgba(250, 247, 240, 0.98);
+  background: var(--paper);
+  background: color-mix(in srgb, var(--paper) 98%, transparent);
   transform: translateY(-2px);
 }
 
@@ -521,7 +535,8 @@ main#main-content:focus {
 .card-surface {
   border: var(--rule);
   border-top: 2px solid var(--ink);
-  background: rgba(250, 247, 240, 0.92);
+  background: var(--paper);
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
   backdrop-filter: blur(6px);
   padding: 20px;
   border-radius: var(--radius-card);
@@ -600,27 +615,59 @@ main#main-content:focus {
 }
 
 .badge.granted {
-  border-color: #C7D3C0;
+  border-color: color-mix(in srgb, var(--forest) 35%, transparent);
   background: var(--forest-wash);
   color: var(--forest);
 }
 
 .badge.restricted {
-  border-color: #E0CE9E;
+  border-color: color-mix(in srgb, var(--ochre) 35%, transparent);
   background: var(--ochre-wash);
-  color: #7A5512;
+  color: var(--ochre-ink, #7A5512);
 }
 
 .badge.accent {
-  border-color: #E3BEB6;
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
   background: var(--accent-wash);
   color: var(--accent-ink);
 }
 
 .badge.info {
-  border-color: #BDCBD9;
+  border-color: color-mix(in srgb, var(--deepblue) 35%, transparent);
   background: var(--deepblue-wash);
   color: var(--deepblue);
+}
+
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-input);
+  background: var(--paper);
+  overflow: hidden;
+}
+
+.theme-switch button {
+  appearance: none;
+  border: 0;
+  border-right: 1px solid var(--ink-10);
+  background: transparent;
+  color: var(--ink-80);
+  font-family: var(--font-sans);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.theme-switch button:last-child {
+  border-right: 0;
+}
+
+.theme-switch button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--paper);
+  font-weight: 600;
 }
 
 .table-pill {

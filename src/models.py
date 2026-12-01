@@ -33,6 +33,7 @@ class UserProfile(BaseModel):
     is_admin: bool
     is_editor: bool
     is_simulating: bool = False
+    roles: list[str] = Field(default_factory=list)
 
 
 class MockPersona(BaseModel):
@@ -211,7 +212,7 @@ class AccessRequestOut(BaseModel):
 class AccessRequestUpdate(BaseModel):
     """Administrator decision payload to approve or reject an access request."""
 
-    status: str = Field(..., pattern="^(approved|rejected)$")
+    status: str = Field(..., pattern="^(approved|rejected|denied)$")
     grant_group: Optional[str] = None
 
 
@@ -328,3 +329,94 @@ class BootstrapResponse(BaseModel):
     my_access_requests: list[AccessRequestOut]
     stats: dict[str, str | int]
     available_groups: list[str]
+    theme_mode: Optional[str] = None
+
+
+class ThemePreferenceRequest(BaseModel):
+    """Request payload to persist the authenticated user's theme mode."""
+
+    theme_mode: str = Field(..., pattern="^(system|light|dark)$")
+
+
+class BrandProfileOut(BaseModel):
+    """Public active company brand profile consumed by Portal, Dictionary, and Admin Console."""
+
+    version: int
+    company_name: str
+    logo_url: str
+    logo_alt_en: str
+    logo_alt_fr: str
+    default_theme_mode: str
+    light_tokens: dict[str, str]
+    dark_tokens: dict[str, str]
+    published_by: str
+    published_at: str
+
+
+class BrandVersionOut(BrandProfileOut):
+    """Versioned brand profile entry including active flag."""
+
+    is_active: bool = False
+
+
+class BrandProfilePayload(BaseModel):
+    """Candidate brand profile tokens and metadata for preview or publish."""
+
+    company_name: Optional[str] = Field(None, min_length=1, max_length=120)
+    logo_url: Optional[str] = Field(None, min_length=1, max_length=500)
+    logo_alt_en: Optional[str] = Field(None, min_length=1, max_length=200)
+    logo_alt_fr: Optional[str] = Field(None, min_length=1, max_length=200)
+    default_theme_mode: Optional[str] = Field(None, pattern="^(system|light|dark)$")
+    light_tokens: Optional[dict[str, str]] = None
+    dark_tokens: Optional[dict[str, str]] = None
+
+
+class ContrastCheckOut(BaseModel):
+    """WCAG 2.1 AA contrast check outcome for a single foreground/background token pair."""
+
+    mode: str
+    pair: str
+    fg: str
+    bg: str
+    ratio: float
+    required: float
+    passed: bool
+
+
+class BrandPreviewResponse(BaseModel):
+    """Validation result for a candidate brand profile without persistence."""
+
+    valid: bool
+    contrast_checks: list[ContrastCheckOut]
+    profile: BrandProfileOut
+
+
+class AdminStatusResponse(BaseModel):
+    """Standardized operational status response for Admin Console aggregation."""
+
+    service: str
+    environment: str
+    version: str
+    git_sha: str
+    status: str
+    checked_at: str
+    last_successful_sync_at: Optional[str] = None
+    last_failure: Optional[str] = None
+    metrics: dict[str, int | str | float | bool] = Field(default_factory=dict)
+    diagnostics_url: str = "/health/ready"
+
+
+class AdminAuditEventOut(BaseModel):
+    """Standardized administrative audit log entry."""
+
+    event_id: str
+    correlation_id: str
+    service: str
+    environment: str
+    actor_email: str
+    actor_role: str
+    action: str
+    resource: str
+    outcome: str
+    created_at: str
+    details: dict = Field(default_factory=dict)

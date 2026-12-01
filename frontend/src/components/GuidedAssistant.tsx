@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { formatTableTitle, t } from "../i18n";
+import { formatDomain, formatNumber, formatTableTitle, t, translateApiError } from "../i18n";
 import type { AssistantResponse, DashboardOut, Locale } from "../types";
 import { Icon } from "./Icon";
 
@@ -13,37 +13,14 @@ export interface GuidedAssistantProps {
   onRequestAccess: (assetType: "workspace" | "dashboard", assetId: string, name: string) => void;
 }
 
-const INTENTS = [
-  {
-    id: "kpi_dashboard",
-    label: "KPI or Power BI report",
-    desc: "Find an executive scorecard, financial variance view, or operational dashboard.",
-  },
-  {
-    id: "table_definition",
-    label: "Metric or dataset definition",
-    desc: "Verify business meanings, calculation rules, or column descriptions.",
-  },
-  {
-    id: "lineage_trace",
-    label: "Where a number comes from",
-    desc: "See which verified datasets feed a Power BI report.",
-  },
-  {
-    id: "access_help",
-    label: "Access & steward support",
-    desc: "Find out which department team or data steward grants access.",
-  },
-];
-
-const DOMAINS = ["", "Enterprise", "Finance", "Research", "HR", "IT"];
-
-const EXAMPLE_PROMPTS = [
-  "Grant awards, budget periods, and encumbrances",
-  "Active research projects and grant applications",
-  "Workforce headcount and compensation bands",
-  "Cloud resources and ETL pipeline schedules",
-];
+const INTENT_IDS = ["kpi_dashboard", "table_definition", "lineage_trace", "access_help"] as const;
+const DOMAINS = ["", "Enterprise", "Finance", "Research", "HR", "IT"] as const;
+const EXAMPLE_KEYS = [
+  "assistant.example.1",
+  "assistant.example.2",
+  "assistant.example.3",
+  "assistant.example.4",
+] as const;
 
 /**
  * Renders the Guided Helper ("Where do I find X?") workflow that matches
@@ -78,14 +55,14 @@ export function GuidedAssistant({
       });
       setResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Assistant lookup failed.");
+      setError(translateApiError(locale, err, "assistant.failed"));
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <section aria-label="Guided support assistant">
+    <section aria-label={t(locale, "a11y.assistant_section")}>
       <div className="section-header">
         <div>
           <div className="eyebrow" style={{ marginBottom: 4 }}>
@@ -112,31 +89,33 @@ export function GuidedAssistant({
               aria-labelledby="assistant-intent-label"
               style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}
             >
-              {INTENTS.map((item) => (
+              {INTENT_IDS.map((id) => (
                 <button
-                  key={item.id}
+                  key={id}
                   type="button"
-                  aria-pressed={intent === item.id ? "true" : "false"}
-                  onClick={() => setIntent(item.id)}
-                  className={`btn sec ${intent === item.id ? "accent" : ""}`}
+                  aria-pressed={intent === id ? "true" : "false"}
+                  onClick={() => setIntent(id)}
+                  className={`btn sec ${intent === id ? "accent" : ""}`}
                   style={{
                     flexDirection: "column",
                     alignItems: "flex-start",
                     textAlign: "left",
                     padding: "12px",
                     height: "auto",
-                    borderColor: intent === item.id ? "var(--accent)" : undefined,
+                    borderColor: intent === id ? "var(--accent)" : undefined,
                   }}
                 >
-                  <span style={{ fontWeight: 600, fontSize: 13 }}>{item.label}</span>
+                  <span style={{ fontWeight: 600, fontSize: 13 }}>
+                    {t(locale, `assistant.intent.${id}.label`)}
+                  </span>
                   <span
                     style={{
                       fontSize: 12,
                       fontWeight: 400,
-                      color: intent === item.id ? "var(--paper)" : "var(--ink-60)",
+                      color: intent === id ? "var(--paper)" : "var(--ink-60)",
                     }}
                   >
-                    {item.desc}
+                    {t(locale, `assistant.intent.${id}.desc`)}
                   </span>
                 </button>
               ))}
@@ -160,7 +139,7 @@ export function GuidedAssistant({
                   className={`btn sm ${domain === dom ? "" : "sec"}`}
                   onClick={() => setDomain(dom)}
                 >
-                  {dom || "Any area"}
+                  {dom ? formatDomain(locale, dom) : t(locale, "assistant.any_area")}
                 </button>
               ))}
             </div>
@@ -176,19 +155,22 @@ export function GuidedAssistant({
               rows={3}
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              placeholder="e.g. Where can I verify grant awards, encumbrances, and budget periods?"
+              placeholder={t(locale, "assistant.question_placeholder")}
             />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
-              {EXAMPLE_PROMPTS.map((ex) => (
-                <button
-                  key={ex}
-                  type="button"
-                  className="table-pill"
-                  onClick={() => setQuestion(ex)}
-                >
-                  <span>{ex}</span>
-                </button>
-              ))}
+              {EXAMPLE_KEYS.map((key) => {
+                const label = t(locale, key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className="table-pill"
+                    onClick={() => setQuestion(label)}
+                  >
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -201,7 +183,7 @@ export function GuidedAssistant({
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button type="submit" className="btn accent" disabled={loading || question.trim().length < 2}>
               <Icon name="compass" size={16} />
-              <span>{loading ? "Searching..." : t(locale, "assistant.ask_button")}</span>
+              <span>{loading ? t(locale, "assistant.searching") : t(locale, "assistant.ask_button")}</span>
             </button>
           </div>
         </form>
@@ -228,7 +210,9 @@ export function GuidedAssistant({
               {result.dashboards.length > 0 ? (
                 <div>
                   <h3 className="eyebrow" style={{ margin: "0 0 8px" }}>
-                    Matching Power BI reports ({result.dashboards.length})
+                    {t(locale, "assistant.matching_reports", {
+                      count: formatNumber(locale, result.dashboards.length),
+                    })}
                   </h3>
                   <div style={{ display: "grid", gap: 10 }}>
                     {result.dashboards.map((d) => (
@@ -236,7 +220,9 @@ export function GuidedAssistant({
                         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                           <strong style={{ fontSize: 14 }}>{d.name}</strong>
                           <span className={`badge ${d.has_access ? "granted" : "restricted"}`}>
-                            {d.has_access ? "Available" : "Request required"}
+                            {d.has_access
+                              ? t(locale, "workspaces.granted")
+                              : t(locale, "workspaces.restricted")}
                           </span>
                         </div>
                         <p className="p-small" style={{ margin: "4px 0 8px" }}>
@@ -249,7 +235,7 @@ export function GuidedAssistant({
                             onClick={() => onOpenDashboard(d)}
                           >
                             <Icon name="external" size={12} />
-                            <span>Open in Power BI</span>
+                            <span>{t(locale, "workspaces.open_pbi")}</span>
                           </button>
                         ) : (
                           <button
@@ -258,7 +244,7 @@ export function GuidedAssistant({
                             onClick={() => onRequestAccess("dashboard", d.dashboard_id, d.name)}
                           >
                             <Icon name="lock" size={12} />
-                            <span>Request access</span>
+                            <span>{t(locale, "workspaces.request_access")}</span>
                           </button>
                         )}
                       </div>
@@ -270,7 +256,9 @@ export function GuidedAssistant({
               {result.tables.length > 0 ? (
                 <div>
                   <h3 className="eyebrow" style={{ margin: "0 0 8px" }}>
-                    Verified datasets ({result.tables.length})
+                    {t(locale, "assistant.verified_datasets", {
+                      count: formatNumber(locale, result.tables.length),
+                    })}
                   </h3>
                   <div style={{ display: "grid", gap: 8 }}>
                     {result.tables.map((tbl) => (
@@ -296,11 +284,11 @@ export function GuidedAssistant({
               {result.stewards.length > 0 ? (
                 <div>
                   <h3 className="eyebrow" style={{ margin: "0 0 6px" }}>
-                    Data stewards
+                    {t(locale, "assistant.data_stewards")}
                   </h3>
                   {result.stewards.map((st) => (
                     <div key={st.steward_email} style={{ fontSize: 13, color: "var(--ink-80)", marginBottom: 4 }}>
-                      {st.domain}: {st.steward_email}
+                      {formatDomain(locale, st.domain)}: {st.steward_email}
                     </div>
                   ))}
                 </div>
@@ -308,7 +296,7 @@ export function GuidedAssistant({
             </div>
           ) : (
             <p className="p-small" style={{ margin: 0 }}>
-              Submit a question on the left to receive tailored dashboard links, plain-language dataset definitions, and the responsible steward to contact.
+              {t(locale, "assistant.empty_results")}
             </p>
           )}
         </aside>

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, safeHref, setStoredToken } from "./api";
 import { AdminAnalytics } from "./components/AdminAnalytics";
+import { AdminBranding } from "./components/AdminBranding";
 import { AdminCatalog } from "./components/AdminCatalog";
 import { BackgroundAnimation } from "./components/BackgroundAnimation";
 import { GuidedAssistant } from "./components/GuidedAssistant";
@@ -10,20 +11,99 @@ import { SignInView } from "./components/SignInView";
 import { SimulatorBar } from "./components/SimulatorBar";
 import { UnifiedSearch } from "./components/UnifiedSearch";
 import { WorkspaceGrid } from "./components/WorkspaceGrid";
-import { formatShelfDepartment, formatTableTitle, t } from "./i18n";
+import {
+  formatDomain,
+  formatNumber,
+  formatShelfDepartment,
+  formatTableTitle,
+  t,
+  translateApiError,
+} from "./i18n";
 import type {
   AccessRequestOut,
   AuthConfigResponse,
   BootstrapResponse,
+  BrandProfile,
   DashboardOut,
   DictionaryTableDetail,
   Locale,
   MockPersona,
   PortalTab,
+  ThemeMode,
   UnifiedSearchResponse,
   UtilizationAnalytics,
   WorkspaceOut,
 } from "./types";
+
+const THEME_STORAGE_KEY = "dd_portal_theme_mode";
+
+function readStoredThemeMode(): ThemeMode | null {
+  try {
+    const val = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (val === "system" || val === "light" || val === "dark") return val;
+  } catch {
+    // ignore storage restriction
+  }
+  return null;
+}
+
+function saveStoredThemeMode(mode: ThemeMode): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+const TOKEN_CSS_MAP: Record<string, string> = {
+  paper: "--paper",
+  paper_deep: "--paper-deep",
+  paper_ink: "--paper-ink",
+  ink: "--ink",
+  ink_90: "--ink-90",
+  ink_80: "--ink-80",
+  ink_60: "--ink-60",
+  ink_40: "--ink-40",
+  ink_20: "--ink-20",
+  ink_10: "--ink-10",
+  border_control: "--border-control",
+  accent: "--accent",
+  accent_ink: "--accent-ink",
+  accent_wash: "--accent-wash",
+  forest: "--forest",
+  forest_wash: "--forest-wash",
+  ochre: "--ochre",
+  ochre_wash: "--ochre-wash",
+  deepblue: "--deepblue",
+  deepblue_wash: "--deepblue-wash",
+};
+
+function resolveEffectiveDark(mode: ThemeMode): boolean {
+  if (mode === "dark") return true;
+  if (mode === "light") return false;
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
+
+function applyBrandAndTheme(mode: ThemeMode, brand: BrandProfile | null): void {
+  const root = document.documentElement;
+  root.setAttribute("data-theme", mode);
+  const isDark = resolveEffectiveDark(mode);
+  if (!brand) {
+    for (const cssVar of Object.values(TOKEN_CSS_MAP)) {
+      root.style.removeProperty(cssVar);
+    }
+    return;
+  }
+  const palette = isDark ? brand.dark_tokens : brand.light_tokens;
+  for (const [tokenKey, cssVar] of Object.entries(TOKEN_CSS_MAP)) {
+    const val = palette?.[tokenKey];
+    if (val) {
+      root.style.setProperty(cssVar, val);
+    } else {
+      root.style.removeProperty(cssVar);
+    }
+  }
+}
 
 function returnToDictionary(handoffUrl?: string | null) {
   const current = new URLSearchParams(window.location.search);
@@ -35,13 +115,15 @@ function returnToDictionary(handoffUrl?: string | null) {
 }
 
 /**
- * Root Data Portal application component managing authentication, locale state,
- * top-level navigation, global `⌘K` search shortcut, and accessible `<dialog>` modals.
+ * Root Data Portal application component managing authentication, locale & theme state,
+ * dynamic company branding, top-level navigation, global `⌘K` search shortcut, and accessible `<dialog>` modals.
  */
 export function App() {
   const [locale, setLocale] = useState<Locale>("en");
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode() || "system");
+  const [brandProfile, setBrandProfile] = useState<BrandProfile | null>(null);
   const [activeTab, setActiveTab] = useState<PortalTab>("overview");
-  const [adminSubTab, setAdminSubTab] = useState<"insights" | "catalog">("insights");
+  const [adminSubTab, setAdminSubTab] = useState<"insights" | "catalog" | "branding">("insights");
 
   const [authConfig, setAuthConfig] = useState<AuthConfigResponse | null>(null);
   const [personas, setPersonas] = useState<MockPersona[]>([]);
@@ -84,7 +166,7 @@ export function App() {
   const [accessJustification, setAccessJustification] = useState("");
   const [accessSubmitting, setAccessSubmitting] = useState(false);
 
-  const [toast, setToast] = useState<{ message: string; isMessageKey: boolean } | null>(null);
+  const [toast, setToast] = useState<{ message: string; isMessageKey: boolean; values?: Record<string, string | number> } | null>(null);
 
   const restoreLastFocus = useCallback(() => {
     const target = lastFocusedRef.current;
@@ -94,8 +176,8 @@ export function App() {
     }
   }, []);
 
-  const showToast = (message: string, isMessageKey = false) => {
-    setToast({ message, isMessageKey });
+  const showToast = (message: string, isMessageKey = false, values?: Record<string, string | number>) => {
+    setToast({ message, isMessageKey, values });
     window.setTimeout(() => setToast(null), 4000);
   };
 
@@ -103,24 +185,59 @@ export function App() {
     async (discoverable: boolean, simGroups: string[] | null) => {
       const data = await api.bootstrap(discoverable, simGroups);
       setBootstrap(data);
+      if (data.theme_mode && !readStoredThemeMode()) {
+        setThemeMode(data.theme_mode);
+      }
       return data;
     },
     []
   );
 
   const loadAdminData = useCallback(async () => {
-    const [an, reqs] = await Promise.all([api.getAnalytics(30), api.listAllAccessRequests()]);
-    setAnalytics(an);
+    const [an, reqs] = await Promise.all([
+      api.getAnalytics(30).catch(() => null),
+      api.listAllAccessRequests().catch(() => []),
+    ]);
+    if (an) setAnalytics(an);
     setAllAccessRequests(reqs);
   }, []);
+
+  useEffect(() => {
+    applyBrandAndTheme(themeMode, brandProfile);
+    if (themeMode !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => applyBrandAndTheme("system", brandProfile);
+    if (mq.addEventListener) {
+      mq.addEventListener("change", listener);
+      return () => mq.removeEventListener("change", listener);
+    }
+    return undefined;
+  }, [themeMode, brandProfile]);
+
+  const handleChangeTheme = (mode: ThemeMode) => {
+    setThemeMode(mode);
+    saveStoredThemeMode(mode);
+    if (bootstrap) {
+      api.saveThemeMode(mode).catch(() => {});
+    }
+  };
 
   useEffect(() => {
     let mounted = true;
     async function init() {
       try {
-        const cfg = await api.getAuthConfig();
+        const [cfg, activeBrand] = await Promise.all([
+          api.getAuthConfig(),
+          api.getActiveBrand().catch(() => null),
+        ]);
         if (!mounted) return;
         setAuthConfig(cfg);
+        if (activeBrand) {
+          setBrandProfile(activeBrand);
+          if (!readStoredThemeMode() && activeBrand.default_theme_mode) {
+            setThemeMode(activeBrand.default_theme_mode);
+          }
+        }
         if (cfg.mock_auth_enabled) {
           try {
             const p = await api.getPersonas();
@@ -154,20 +271,24 @@ export function App() {
   }, [includeDiscoverable, simulatedGroups, loadBootstrap]);
 
   useEffect(() => {
-    if (activeTab === "admin" && bootstrap?.user.is_admin) {
+    if (activeTab === "admin" && bootstrap) {
       loadAdminData().catch(() => {});
     }
-  }, [activeTab, bootstrap?.user.is_admin, loadAdminData]);
+  }, [activeTab, bootstrap, loadAdminData]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
+    const brandName =
+      brandProfile && brandProfile.company_name !== "Data Platform"
+        ? brandProfile.company_name
+        : t(locale, "app.title");
     const sectionTitle = !bootstrap
-      ? t(locale, "app.title")
-      : `${t(locale, `nav.${activeTab}`)} — ${t(locale, "app.title")}`;
+      ? brandName
+      : `${t(locale, `nav.${activeTab}`)} — ${brandName}`;
     document.title = !bootstrap
-      ? `${t(locale, "app.title")} — Power BI & ${t(locale, "app.companion")}`
+      ? `${brandName} — Power BI & ${t(locale, "app.companion")}`
       : sectionTitle;
-  }, [locale, activeTab, bootstrap]);
+  }, [locale, activeTab, bootstrap, brandProfile]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -196,15 +317,17 @@ export function App() {
       const data = await loadBootstrap(includeDiscoverable, null);
       returnToDictionary(data.dd_handoff_url);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Sign-in failed.");
+      setAuthError(translateApiError(locale, err, "auth.signin_failed"));
     } finally {
       setAuthLoading(false);
     }
   };
 
   const handleLogout = async () => {
+    let logoutUrl: string | null | undefined = null;
     try {
-      await api.logout();
+      const res = await api.logout();
+      logoutUrl = res.logout_url;
     } catch {
       // ignore
     }
@@ -213,6 +336,9 @@ export function App() {
     setSimulatedGroups(null);
     setSimulatorOpen(false);
     setAuthConfig((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    if (logoutUrl) {
+      window.location.assign(logoutUrl);
+    }
   };
 
   const handleRunSearch = async (q: string) => {
@@ -222,7 +348,7 @@ export function App() {
       const res = await api.unifiedSearch(q, includeDiscoverable, simulatedGroups);
       setSearchResults(res);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Search failed.");
+      showToast(translateApiError(locale, err, "search.failed"));
     } finally {
       setSearchLoading(false);
     }
@@ -231,7 +357,7 @@ export function App() {
   const handleOpenDashboard = (d: DashboardOut) => {
     const targetUrl = safeHref(d.embed_or_deep_url);
     if (!targetUrl) {
-      showToast("Dashboard link is unavailable or invalid.");
+      showToast("workspaces.link_unavailable", true);
       return;
     }
     api
@@ -251,7 +377,7 @@ export function App() {
   const handleOpenWorkspace = (w: WorkspaceOut) => {
     const targetUrl = safeHref(w.workspace_url);
     if (!targetUrl) {
-      showToast("Workspace link is unavailable or invalid.");
+      showToast("workspaces.workspace_link_unavailable", true);
       return;
     }
     api
@@ -288,7 +414,7 @@ export function App() {
         )
         .catch(() => {});
     } catch (err) {
-      setTableError(err instanceof Error ? err.message : "Table not accessible.");
+      setTableError(translateApiError(locale, err, "dialog.table_not_accessible"));
     }
   };
 
@@ -330,9 +456,9 @@ export function App() {
       );
       accessDialogRef.current?.close();
       await loadBootstrap(includeDiscoverable, simulatedGroups);
-      showToast(`Access request submitted for ${accessTarget.name}.`);
+      showToast("dialog.access_submitted", true, { name: accessTarget.name });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to submit access request.");
+      showToast(translateApiError(locale, err, "dialog.access_failed"));
     } finally {
       setAccessSubmitting(false);
     }
@@ -359,6 +485,9 @@ export function App() {
         personas={personas}
         locale={locale}
         onToggleLocale={() => setLocale(locale === "en" ? "fr" : "en")}
+        themeMode={themeMode}
+        onChangeTheme={handleChangeTheme}
+        brandProfile={brandProfile}
         onSelectPersona={handleSelectPersona}
         mockAuthEnabled={authConfig?.mock_auth_enabled}
         oidcEnabled={authConfig?.oidc_enabled}
@@ -398,6 +527,14 @@ export function App() {
     return assetId;
   };
 
+  const canBrandAdmin =
+    user.is_admin || Boolean(user.roles?.includes("brand_administrator"));
+  const canFullAdmin = user.is_admin;
+
+  const wsCount = Number(stats.granted_workspaces || 0);
+  const dbCount = Number(stats.granted_dashboards || 0);
+  const tblCount = Number(stats.granted_tables || 0);
+
   return (
     <div className="portal-shell">
       <a href="#main-content" className="skip-link">
@@ -411,6 +548,9 @@ export function App() {
         onSelectTab={setActiveTab}
         locale={locale}
         onToggleLocale={() => setLocale(locale === "en" ? "fr" : "en")}
+        themeMode={themeMode}
+        onChangeTheme={handleChangeTheme}
+        brandProfile={brandProfile}
         ddAppUrl={dictionaryUrl}
         onOpenDictionary={() => {
           api.logEvent({ event_type: "dictionary_handoff", asset_type: "app", asset_id: "datadictionary" }, simulatedGroups).catch(() => {});
@@ -422,6 +562,7 @@ export function App() {
 
       {user.is_admin && (simulatorOpen || user.is_simulating) ? (
         <SimulatorBar
+          locale={locale}
           personas={personas}
           availableGroups={bootstrap.available_groups ?? []}
           simulatedGroups={simulatedGroups}
@@ -438,8 +579,8 @@ export function App() {
         <div role="status" aria-live="polite" aria-atomic="true">
           {toast ? (
             <div className="notice-strip" style={{ marginBottom: 24 }}>
-              <Icon name="check" size={16} color="#B8362A" />
-              <span>{toast.isMessageKey ? t(locale, toast.message) : toast.message}</span>
+              <Icon name="check" size={16} color="var(--accent)" />
+              <span>{toast.isMessageKey ? t(locale, toast.message, toast.values) : toast.message}</span>
             </div>
           ) : null}
         </div>
@@ -448,7 +589,7 @@ export function App() {
           <div style={{ display: "grid", gap: 44 }}>
             <section className="hero-banner">
               <div className="eyebrow" style={{ marginBottom: 10 }}>
-                {t(locale, "overview.eyebrow")} · {user.department}
+                {t(locale, "overview.eyebrow")} · {formatShelfDepartment(locale, user.department)}
               </div>
               <h1 className="h1" style={{ margin: "0 0 14px" }}>
                 {t(locale, "overview.headline")}
@@ -490,12 +631,12 @@ export function App() {
                   marginBottom: 18,
                 }}
               >
-                <span className="meta">Popular topics:</span>
+                <span className="meta">{t(locale, "overview.popular_topics")}</span>
                 {[
-                  { label: "Grants", q: "grant" },
-                  { label: "Encumbrances", q: "encumbrance" },
-                  { label: "Company OKRs", q: "okr" },
-                  { label: "Employees", q: "employees" },
+                  { key: "overview.topic_grants", q: "grant" },
+                  { key: "overview.topic_encumbrances", q: "encumbrance" },
+                  { key: "overview.topic_okrs", q: "okr" },
+                  { key: "overview.topic_employees", q: "employees" },
                 ].map((topic) => (
                   <button
                     key={topic.q}
@@ -506,7 +647,7 @@ export function App() {
                       handleRunSearch(topic.q);
                     }}
                   >
-                    <span>{topic.label}</span>
+                    <span>{t(locale, topic.key)}</span>
                   </button>
                 ))}
               </div>
@@ -523,10 +664,12 @@ export function App() {
                 }}
               >
                 <div style={{ fontSize: 13, color: "var(--ink-60)" }}>
-                  <strong style={{ color: "var(--ink)" }}>{stats.granted_workspaces}</strong> workspaces ·{" "}
-                  <strong style={{ color: "var(--ink)" }}>{stats.granted_dashboards}</strong> dashboards ·{" "}
-                  <strong style={{ color: "var(--ink)" }}>{stats.granted_tables}</strong>{" "}
-                  {t(locale, "overview.tables_granted")}
+                  <strong style={{ color: "var(--ink)" }}>{formatNumber(locale, wsCount)}</strong>{" "}
+                  {t(locale, wsCount === 1 ? "overview.stats_workspaces_one" : "overview.stats_workspaces_many")} ·{" "}
+                  <strong style={{ color: "var(--ink)" }}>{formatNumber(locale, dbCount)}</strong>{" "}
+                  {t(locale, dbCount === 1 ? "overview.stats_dashboards_one" : "overview.stats_dashboards_many")} ·{" "}
+                  <strong style={{ color: "var(--ink)" }}>{formatNumber(locale, tblCount)}</strong>{" "}
+                  {t(locale, tblCount === 1 ? "overview.stats_datasets_one" : "overview.stats_datasets_many")}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
@@ -557,7 +700,7 @@ export function App() {
               </div>
             </section>
 
-            <section aria-label="Product overview">
+            <section aria-label={t(locale, "a11y.product_overview")}>
               <div className="eyebrow" style={{ marginBottom: 6 }}>
                 {t(locale, "pillar.section_eyebrow")}
               </div>
@@ -567,7 +710,7 @@ export function App() {
 
               <div className="product-pillars-grid">
                 <article className="pillar-card">
-                  <div className="pillar-index mono">01 · Power BI</div>
+                  <div className="pillar-index mono">{t(locale, "overview.pillar_label_1")}</div>
                   <h3 className="h4" style={{ margin: "6px 0 8px" }}>
                     {t(locale, "pillar.1.title")}
                   </h3>
@@ -585,7 +728,7 @@ export function App() {
                 </article>
 
                 <article className="pillar-card">
-                  <div className="pillar-index mono">02 · Data Dictionary</div>
+                  <div className="pillar-index mono">{t(locale, "overview.pillar_label_2")}</div>
                   <h3 className="h4" style={{ margin: "6px 0 8px" }}>
                     {t(locale, "pillar.2.title")}
                   </h3>
@@ -610,7 +753,7 @@ export function App() {
                 </article>
 
                 <article className="pillar-card">
-                  <div className="pillar-index mono">03 · Support &amp; Access</div>
+                  <div className="pillar-index mono">{t(locale, "overview.pillar_label_3")}</div>
                   <h3 className="h4" style={{ margin: "6px 0 8px" }}>
                     {t(locale, "pillar.3.title")}
                   </h3>
@@ -640,7 +783,7 @@ export function App() {
                     className="btn ghost sm"
                     onClick={() => setActiveTab("workspaces")}
                   >
-                    <span>All dashboards</span>
+                    <span>{t(locale, "overview.all_dashboards")}</span>
                     <Icon name="arrow" size={13} />
                   </button>
                 </div>
@@ -658,11 +801,11 @@ export function App() {
                         }}
                       >
                         <span className="eyebrow">
-                          {d.domain} · {d.workspace_name}
+                          {formatDomain(locale, d.domain)} · {d.workspace_name}
                         </span>
                         <span className="badge granted">
                           <Icon name="check" size={11} />
-                          <span>Included in your access</span>
+                          <span>{t(locale, "overview.included_access")}</span>
                         </span>
                       </div>
 
@@ -708,7 +851,7 @@ export function App() {
                           <Icon
                             name="pin"
                             size={13}
-                            color={d.is_pinned ? "#B8362A" : undefined}
+                            color={d.is_pinned ? "var(--accent)" : undefined}
                           />
                           <span>
                             {d.is_pinned
@@ -747,7 +890,7 @@ export function App() {
                         >
                           <div>
                             <div style={{ fontWeight: 600, fontSize: 13 }}>{d.name}</div>
-                            <div className="meta">{d.domain}</div>
+                            <div className="meta">{formatDomain(locale, d.domain)}</div>
                           </div>
                           <button
                             type="button"
@@ -833,7 +976,7 @@ export function App() {
                           <Icon
                             name="pin"
                             size={12}
-                            color={tbl.is_pinned ? "#B8362A" : undefined}
+                            color={tbl.is_pinned ? "var(--accent)" : undefined}
                           />
                         </button>
                       </div>
@@ -864,14 +1007,14 @@ export function App() {
             </section>
 
             {announcements.length > 0 ? (
-              <section aria-label="Catalog notices">
+              <section aria-label={t(locale, "a11y.notices_section")}>
                 <h2 className="eyebrow" style={{ margin: "0 0 10px" }}>
                   {t(locale, "overview.announcements_title")}
                 </h2>
                 <div style={{ display: "grid", gap: 8 }}>
                   {announcements.map((ann) => (
                     <div key={ann.announcement_id} className="notice-strip">
-                      <span className="badge">{ann.category}</span>
+                      <span className="badge">{t(locale, `admin.cat_${ann.category}`)}</span>
                       <div>
                         <strong>{ann.title}</strong> — {ann.body}
                       </div>
@@ -933,107 +1076,131 @@ export function App() {
           />
         ) : null}
 
-        {activeTab === "admin" && user.is_admin ? (
-          <section aria-label="Management and utilization insights">
+        {activeTab === "admin" && (canFullAdmin || canBrandAdmin) ? (
+          <section aria-label={t(locale, "a11y.admin_section")}>
             <div className="section-header">
               <div>
                 <div className="eyebrow" style={{ marginBottom: 4 }}>
-                  § Stewardship &amp; insights
+                  {t(locale, "admin.eyebrow")}
                 </div>
                 <h1 className="h2" style={{ margin: 0, fontSize: 36 }}>
                   {t(locale, "nav.admin")}
                 </h1>
               </div>
 
-              <div role="group" aria-label="Stewardship sections" style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="button"
-                  className={`btn sm ${adminSubTab === "insights" ? "accent" : "sec"}`}
-                  aria-pressed={adminSubTab === "insights" ? "true" : "false"}
-                  aria-controls="admin-subview"
-                  onClick={() => setAdminSubTab("insights")}
-                >
-                  <Icon name="barChart" size={14} />
-                  <span>{t(locale, "admin.insights_tab")}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`btn sm ${adminSubTab === "catalog" ? "accent" : "sec"}`}
-                  aria-pressed={adminSubTab === "catalog" ? "true" : "false"}
-                  aria-controls="admin-subview"
-                  onClick={() => setAdminSubTab("catalog")}
-                >
-                  <Icon name="edit" size={14} />
-                  <span>{t(locale, "admin.catalog_tab")}</span>
-                </button>
+              <div role="group" aria-label={t(locale, "a11y.stewardship_sections")} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {canFullAdmin ? (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn sm ${adminSubTab === "insights" ? "accent" : "sec"}`}
+                      aria-pressed={adminSubTab === "insights" ? "true" : "false"}
+                      aria-controls="admin-subview"
+                      onClick={() => setAdminSubTab("insights")}
+                    >
+                      <Icon name="barChart" size={14} />
+                      <span>{t(locale, "admin.insights_tab")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${adminSubTab === "catalog" ? "accent" : "sec"}`}
+                      aria-pressed={adminSubTab === "catalog" ? "true" : "false"}
+                      aria-controls="admin-subview"
+                      onClick={() => setAdminSubTab("catalog")}
+                    >
+                      <Icon name="edit" size={14} />
+                      <span>{t(locale, "admin.catalog_tab")}</span>
+                    </button>
+                  </>
+                ) : null}
+                {canBrandAdmin ? (
+                  <button
+                    type="button"
+                    className={`btn sm ${adminSubTab === "branding" ? "accent" : "sec"}`}
+                    aria-pressed={adminSubTab === "branding" ? "true" : "false"}
+                    aria-controls="admin-subview"
+                    onClick={() => setAdminSubTab("branding")}
+                  >
+                    <Icon name="tag" size={14} />
+                    <span>{t(locale, "admin.branding_tab")}</span>
+                  </button>
+                ) : null}
               </div>
             </div>
 
             <div id="admin-subview">
-              {adminSubTab === "insights" ? (
-              <AdminAnalytics
-                analytics={analytics}
-                onRefresh={loadAdminData}
-                onSyncDatabricks={() => api.syncUtilization()}
-                onJumpToCatalogWithQuery={(q) => {
-                  setCatalogPrefill(q);
-                  setAdminSubTab("catalog");
-                }}
-              />
-            ) : (
-              <AdminCatalog
-                workspaces={workspaces}
-                dashboards={dashboards}
-                announcements={announcements}
-                accessRequests={allAccessRequests}
-                availableGroups={bootstrap.available_groups ?? []}
-                prefillTitle={catalogPrefill}
-                onSaveWorkspace={async (payload, id) => {
-                  await api.saveWorkspace(payload, id);
-                  await Promise.all([
-                    loadBootstrap(includeDiscoverable, simulatedGroups),
-                    loadAdminData(),
-                  ]);
-                }}
-                onDeleteWorkspace={async (id) => {
-                  await api.deleteWorkspace(id);
-                  await Promise.all([
-                    loadBootstrap(includeDiscoverable, simulatedGroups),
-                    loadAdminData(),
-                  ]);
-                }}
-                onSaveDashboard={async (payload, id) => {
-                  await api.saveDashboard(payload, id);
-                  await Promise.all([
-                    loadBootstrap(includeDiscoverable, simulatedGroups),
-                    loadAdminData(),
-                  ]);
-                }}
-                onDeleteDashboard={async (id) => {
-                  await api.deleteDashboard(id);
-                  await Promise.all([
-                    loadBootstrap(includeDiscoverable, simulatedGroups),
-                    loadAdminData(),
-                  ]);
-                }}
-                onCreateAnnouncement={async (payload) => {
-                  await api.createAnnouncement(payload);
-                  await loadBootstrap(includeDiscoverable, simulatedGroups);
-                }}
-                onDeleteAnnouncement={async (id) => {
-                  await api.deleteAnnouncement(id);
-                  await loadBootstrap(includeDiscoverable, simulatedGroups);
-                }}
-                onResolveRequest={async (reqId, st, grantGroup) => {
-                  await api.resolveAccessRequest(reqId, st, grantGroup);
-                  await Promise.all([
-                    loadBootstrap(includeDiscoverable, simulatedGroups),
-                    loadAdminData(),
-                  ]);
-                }}
-                onTriggerPbiSync={() => api.triggerPbiSync()}
-              />
-              )}
+              {adminSubTab === "insights" && canFullAdmin ? (
+                <AdminAnalytics
+                  locale={locale}
+                  analytics={analytics}
+                  onRefresh={loadAdminData}
+                  onSyncDatabricks={() => api.syncUtilization()}
+                  onJumpToCatalogWithQuery={(q) => {
+                    setCatalogPrefill(q);
+                    setAdminSubTab("catalog");
+                  }}
+                />
+              ) : adminSubTab === "branding" && canBrandAdmin ? (
+                <AdminBranding
+                  locale={locale}
+                  activeBrand={brandProfile}
+                  onBrandUpdated={(updated) => setBrandProfile(updated)}
+                />
+              ) : canFullAdmin ? (
+                <AdminCatalog
+                  locale={locale}
+                  workspaces={workspaces}
+                  dashboards={dashboards}
+                  announcements={announcements}
+                  accessRequests={allAccessRequests}
+                  availableGroups={bootstrap.available_groups ?? []}
+                  prefillTitle={catalogPrefill}
+                  onSaveWorkspace={async (payload, id) => {
+                    await api.saveWorkspace(payload, id);
+                    await Promise.all([
+                      loadBootstrap(includeDiscoverable, simulatedGroups),
+                      loadAdminData(),
+                    ]);
+                  }}
+                  onDeleteWorkspace={async (id) => {
+                    await api.deleteWorkspace(id);
+                    await Promise.all([
+                      loadBootstrap(includeDiscoverable, simulatedGroups),
+                      loadAdminData(),
+                    ]);
+                  }}
+                  onSaveDashboard={async (payload, id) => {
+                    await api.saveDashboard(payload, id);
+                    await Promise.all([
+                      loadBootstrap(includeDiscoverable, simulatedGroups),
+                      loadAdminData(),
+                    ]);
+                  }}
+                  onDeleteDashboard={async (id) => {
+                    await api.deleteDashboard(id);
+                    await Promise.all([
+                      loadBootstrap(includeDiscoverable, simulatedGroups),
+                      loadAdminData(),
+                    ]);
+                  }}
+                  onCreateAnnouncement={async (payload) => {
+                    await api.createAnnouncement(payload);
+                    await loadBootstrap(includeDiscoverable, simulatedGroups);
+                  }}
+                  onDeleteAnnouncement={async (id) => {
+                    await api.deleteAnnouncement(id);
+                    await loadBootstrap(includeDiscoverable, simulatedGroups);
+                  }}
+                  onResolveRequest={async (reqId, st, grantGroup) => {
+                    await api.resolveAccessRequest(reqId, st, grantGroup);
+                    await Promise.all([
+                      loadBootstrap(includeDiscoverable, simulatedGroups),
+                      loadAdminData(),
+                    ]);
+                  }}
+                  onTriggerPbiSync={() => api.triggerPbiSync()}
+                />
+              ) : null}
             </div>
           </section>
         ) : null}
@@ -1042,17 +1209,19 @@ export function App() {
       <footer className="portal-footer">
         <div className="portal-footer-inner">
           <span>
-            Data Portal — Your organization&apos;s home for business reporting &amp; trusted data definitions · Personalized for {user.department}
+            {t(locale, "app.footer_home", {
+              department: formatShelfDepartment(locale, user.department),
+            })}
           </span>
           <span>
-            Companion:{" "}
+            {t(locale, "app.footer_companion")}{" "}
             {safeDdAppUrl ? (
               <a href={safeDdAppUrl} target="_blank" rel="noopener noreferrer">
-                Data Dictionary
+                {t(locale, "app.companion")}
                 <span className="sr-only"> ({t(locale, "a11y.opens_new_tab")})</span>
               </a>
             ) : (
-              <span>Data Dictionary</span>
+              <span>{t(locale, "app.companion")}</span>
             )}
           </span>
         </div>
@@ -1068,9 +1237,9 @@ export function App() {
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 16 }}>
           <div>
-            <div className="eyebrow">Business data definition</div>
+            <div className="eyebrow">{t(locale, "dialog.table_eyebrow")}</div>
             <h2 id="table-dialog-title" className="h3" style={{ margin: "4px 0 0", fontSize: 24 }}>
-              {tableDetail ? formatTableTitle(tableDetail.full_name) : "Loading definition..."}
+              {tableDetail ? formatTableTitle(tableDetail.full_name) : t(locale, "dialog.table_loading_title")}
             </h2>
           </div>
           <button
@@ -1078,7 +1247,7 @@ export function App() {
             type="button"
             className="btn ghost sm"
             onClick={() => tableDialogRef.current?.close()}
-            aria-label="Close table preview"
+            aria-label={t(locale, "a11y.close_table_preview")}
           >
             <Icon name="x" size={16} />
           </button>
@@ -1091,21 +1260,27 @@ export function App() {
         ) : tableDetail ? (
           <div style={{ marginTop: 16 }}>
             <p className="p-small" style={{ margin: "0 0 12px" }}>
-              {tableDetail.description || "No business description documented yet."}
+              {tableDetail.description || t(locale, "dialog.table_no_desc")}
             </p>
             <div style={{ fontSize: 12, color: "var(--ink-60)", marginBottom: 16 }}>
-              Domain: {tableDetail.domain || "—"} · Steward: {tableDetail.steward_email || "—"} · Data Quality:{" "}
-              {tableDetail.dq_score && tableDetail.dq_status
-                ? `${tableDetail.dq_score} (${tableDetail.dq_status})`
-                : tableDetail.dq_score || tableDetail.dq_status || "—"}
+              {t(locale, "dialog.table_meta", {
+                domain: tableDetail.domain ? formatDomain(locale, tableDetail.domain) : "—",
+                steward: tableDetail.steward_email || "—",
+                quality:
+                  tableDetail.dq_score && tableDetail.dq_status
+                    ? `${tableDetail.dq_score} (${tableDetail.dq_status})`
+                    : tableDetail.dq_score || tableDetail.dq_status || "—",
+              })}
             </div>
             <table className="editorial-table">
-              <caption className="sr-only">Columns and business definitions for {formatTableTitle(tableDetail.full_name)}</caption>
+              <caption className="sr-only">
+                {t(locale, "dialog.table_caption", { name: formatTableTitle(tableDetail.full_name) })}
+              </caption>
               <thead>
                 <tr>
-                  <th scope="col">Field</th>
-                  <th scope="col">Format</th>
-                  <th scope="col">Definition</th>
+                  <th scope="col">{t(locale, "dialog.col_field")}</th>
+                  <th scope="col">{t(locale, "dialog.col_format")}</th>
+                  <th scope="col">{t(locale, "dialog.col_definition")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1131,7 +1306,7 @@ export function App() {
                   className="btn accent sm"
                 >
                   <Icon name="book" size={14} />
-                  <span>Open in Data Dictionary</span>
+                  <span>{t(locale, "dialog.open_dictionary")}</span>
                   <Icon name="external" size={12} />
                   <span className="sr-only"> ({t(locale, "a11y.opens_new_tab")})</span>
                 </a>
@@ -1140,7 +1315,7 @@ export function App() {
           </div>
         ) : (
           <div role="status" aria-live="polite" style={{ marginTop: 16 }}>
-            <p className="p-small">Loading dataset columns and definitions...</p>
+            <p className="p-small">{t(locale, "dialog.table_loading_body")}</p>
           </div>
         )}
       </dialog>
@@ -1155,7 +1330,7 @@ export function App() {
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 16 }}>
           <div>
-            <div className="eyebrow">Workspace &amp; report access request</div>
+            <div className="eyebrow">{t(locale, "dialog.access_eyebrow")}</div>
             <h2 id="access-dialog-title" className="h3" style={{ margin: "4px 0 0", fontSize: 24 }}>
               {accessTarget?.name}
             </h2>
@@ -1164,7 +1339,7 @@ export function App() {
             type="button"
             className="btn ghost sm"
             onClick={() => accessDialogRef.current?.close()}
-            aria-label="Close access request"
+            aria-label={t(locale, "a11y.close_access_request")}
           >
             <Icon name="x" size={16} />
           </button>
@@ -1173,7 +1348,7 @@ export function App() {
         <form onSubmit={submitAccessRequest} style={{ display: "grid", gap: 14, marginTop: 16 }}>
           <div>
             <label htmlFor="access-justification" className="field-label">
-              Business justification for the data steward
+              {t(locale, "dialog.access_justification_label")}
             </label>
             <textarea
               ref={accessTextareaRef}
@@ -1184,7 +1359,7 @@ export function App() {
               minLength={4}
               value={accessJustification}
               onChange={(e) => setAccessJustification(e.target.value)}
-              placeholder="Explain the business decision or reporting workflow requiring this workspace."
+              placeholder={t(locale, "dialog.access_placeholder")}
             />
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -1193,10 +1368,10 @@ export function App() {
               className="btn sec sm"
               onClick={() => accessDialogRef.current?.close()}
             >
-              Cancel
+              {t(locale, "dialog.cancel")}
             </button>
             <button type="submit" className="btn accent sm" disabled={accessSubmitting}>
-              {accessSubmitting ? "Submitting..." : "Submit access request"}
+              {accessSubmitting ? t(locale, "dialog.submitting") : t(locale, "dialog.submit_access")}
             </button>
           </div>
         </form>

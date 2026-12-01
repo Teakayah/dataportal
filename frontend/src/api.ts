@@ -4,15 +4,28 @@ import type {
   AssistantResponse,
   AuthConfigResponse,
   BootstrapResponse,
+  BrandPreviewResponse,
+  BrandProfile,
+  BrandVersion,
   DashboardOut,
   DictionaryTableDetail,
   MockPersona,
   PreferenceItem,
+  ThemeMode,
   UnifiedSearchResponse,
   UserProfile,
   UtilizationAnalytics,
   WorkspaceOut,
 } from "./types";
+
+/** Structured API error carrying HTTP status code and server detail string. */
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 let inMemoryToken: string | null = null;
 const CSRF_COOKIE_NAME = "dd_csrf_token";
@@ -106,7 +119,8 @@ async function apiFetch<T>(
       headers["X-CSRF-Token"] = csrfToken;
     }
   }
-  if (options.body && !headers["Content-Type"]) {
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
+  if (options.body && !isFormData && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
   if (simulateGroups && simulateGroups.length > 0) {
@@ -128,7 +142,7 @@ async function apiFetch<T>(
     } catch {
       // ignore json parse error
     }
-    throw new Error(detail);
+    throw new ApiError(resp.status, detail);
   }
   return (await resp.json()) as T;
 }
@@ -156,8 +170,21 @@ export const api = {
     );
   },
   /** Terminates the current authenticated session on the backend. */
-  logout(): Promise<{ status: string }> {
-    return apiFetch<{ status: string }>("/api/v1/auth/logout", { method: "POST" });
+  logout(): Promise<{ status: string; logout_url?: string | null }> {
+    return apiFetch<{ status: string; logout_url?: string | null }>("/api/v1/auth/logout", {
+      method: "POST",
+    });
+  },
+  /** Fetches the public active company brand profile. */
+  getActiveBrand(): Promise<BrandProfile> {
+    return apiFetch<BrandProfile>("/api/v1/brand/active");
+  },
+  /** Persists the authenticated user's preferred theme mode. */
+  saveThemeMode(themeMode: ThemeMode): Promise<{ theme_mode: ThemeMode }> {
+    return apiFetch<{ theme_mode: ThemeMode }>("/api/v1/portal/theme", {
+      method: "PUT",
+      body: JSON.stringify({ theme_mode: themeMode }),
+    });
   },
   /** Loads the portal bootstrap payload (user profile, workspaces, dashboards, tables, announcements, preferences, and stats). */
   bootstrap(
@@ -352,6 +379,51 @@ export const api = {
     return apiFetch(`/api/v1/admin/access-requests/${encodeURIComponent(requestId)}`, {
       method: "PUT",
       body: JSON.stringify({ status, grant_group: grantGroup || null }),
+    });
+  },
+  /** Lists versioned company brand profiles (brand_administrator or admin). */
+  listBrandProfiles(): Promise<BrandVersion[]> {
+    return apiFetch<BrandVersion[]>("/api/v1/admin/brand/profiles");
+  },
+  /** Validates candidate brand tokens and WCAG 2.1 AA contrast without persisting. */
+  previewBrandProfile(payload: Record<string, unknown>): Promise<BrandPreviewResponse> {
+    return apiFetch<BrandPreviewResponse>("/api/v1/admin/brand/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  /** Publishes a new active company brand profile version. */
+  publishBrandProfile(payload: Record<string, unknown>): Promise<BrandProfile> {
+    return apiFetch<BrandProfile>("/api/v1/admin/brand/publish", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  /** Restores a prior brand profile version as a new active version. */
+  restoreBrandProfile(version: number): Promise<BrandProfile> {
+    return apiFetch<BrandProfile>(`/api/v1/admin/brand/restore/${version}`, {
+      method: "POST",
+    });
+  },
+  /** Resets company branding to editorial defaults. */
+  resetBrandProfile(): Promise<BrandProfile> {
+    return apiFetch<BrandProfile>("/api/v1/admin/brand/reset", {
+      method: "POST",
+    });
+  },
+  /** Uploads a validated PNG/JPEG/WEBP company logo with localized alt text. */
+  uploadBrandLogo(
+    file: File,
+    altEn: string,
+    altFr: string
+  ): Promise<{ asset_id: string; logo_url: string; content_type: string; size_bytes: number; alt_en: string; alt_fr: string }> {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("alt_en", altEn);
+    form.append("alt_fr", altFr);
+    return apiFetch("/api/v1/admin/brand/logo", {
+      method: "POST",
+      body: form,
     });
   },
 };

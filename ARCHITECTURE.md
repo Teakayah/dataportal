@@ -22,12 +22,13 @@ graph TD
 
 ## Core Architectural Pillars
 
-### 1. Authentication, Graph Overage & Defense-in-Depth (`src/auth.py`, `src/routers/auth_router.py`)
-- **Production Entra ID OIDC BFF & JWT Validation**: `GET /api/v1/auth/login` initiates PKCE Authorization Code flow with an HMAC-signed `dd_oidc_state` cookie, and `GET /api/v1/auth/callback` exchanges the code, validates tokens, and sets `dd_portal_session` (`HttpOnly`, `SameSite=Lax`, `Secure` in production) plus `dd_csrf_token`. `validate_token` decodes RS256 Bearer JWTs against Entra ID JWKS (`TENANT_ID`, `API_AUDIENCE` / `CLIENT_ID`, cached 3600s with `asyncio.Lock`-guarded `kid`-miss refresh) and requires a non-empty `oid`/`sub`.
+### 1. Authentication, Session Isolation, Graph Overage & Scoped Admin RBAC (`src/auth.py`, `src/routers/auth_router.py`, `src/services/session_store.py`)
+- **Production Entra ID OIDC BFF & Session Isolation**: `GET /api/v1/auth/login` initiates PKCE Authorization Code flow with a single-use HMAC-signed `dd_oidc_state` cookie (preserving sanitized relative `return_to` paths), and `GET /api/v1/auth/callback` exchanges the code, validates RS256 `id_token` (with `nonce`) and `access_token` (`iss`, `aud`, `tid`, `exp`, matching `oid`/`sub`), and stores user claims + delegated `raw_token` in a server-side cryptographic session store (`sid-...`) referenced by the `HttpOnly` `dd_portal_session` cookie. `POST /api/v1/auth/logout` revokes the server-side session and returns an RP-initiated Entra `logout_url`.
 - **CSRF Protection**: Cookie-authenticated mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) must supply an `X-CSRF-Token` header matching the `dd_csrf_token` cookie; explicit `Authorization: Bearer` requests are exempt. The frontend stores no tokens in `localStorage`.
+- **Scoped Admin API & Audit**: `require_admin_role()` enforces least-privilege roles (`operations_viewer`, `service_operator`, `brand_administrator`, `access_approver`, plus `admin` superset) from Entra `roles` claims, `ADMIN_GROUPS`, or dev sentinel tokens (`mock-ops-viewer`, `mock-service-operator`, `mock-brand-admin`, `mock-access-approver`). All `/api/v1/admin/*` routes echo `X-Correlation-ID`, enforce `X-Target-Environment` (`409` on mismatch), persist audit events in `user_data.admin_audit_log`, and support `Idempotency-Key` deduplication (`user_data.admin_idempotency`).
 - **Graph Overage Resolution**: When Entra omits inline `groups` and sets `_claim_names.groups`, `_fetch_groups_graph` performs an OAuth2 On-Behalf-Of (`on_behalf_of`) exchange with `CLIENT_ID`/`CLIENT_SECRET`, paginates `https://graph.microsoft.com/v1.0/me/getMemberObjects` (`@odata.nextLink`), caches successes per `oid` for 3600s, and raises `HTTP 503` on failure (never caching empty groups).
-- **Development Mock Personas**: `mock-<persona>` tokens and `/api/v1/auth/{personas,mock-login}` are gated on **both** `ENVIRONMENT=development` and `ENABLE_MOCK_AUTH=true`.
-- **Admin Role Simulator**: `X-Simulate-Groups` is honored only for `user.is_admin` (non-admins receive `HTTP 403`). Admin routes use `require_admin` (which ignores `X-Simulate-Groups`), simulated requests suppress telemetry writes, and `dd_client` evaluates simulated groups locally rather than forwarding the admin's raw JWT to `dd-api`.
+- **Development Mock Personas**: `mock-<persona>` tokens and `/api/v1/auth/{personas,mock-login,demo-handoff*}` are gated on **both** `ENVIRONMENT=development` and `ENABLE_MOCK_AUTH=true`.
+- **Admin Role Simulator**: `X-Simulate-Groups` is honored only for `user.is_admin` (non-admins receive `HTTP 403`). Admin routes use `require_admin` / `require_admin_role` (which ignore `X-Simulate-Groups`), simulated requests suppress telemetry writes, and `dd_client` evaluates simulated groups locally rather than forwarding the admin's raw JWT to `dd-api`.
 
 ### 2. SQL Push-Down RBAC (`src/db.py`, `src/services/dd_client.py`)
 - `list_authorized_workspaces` and `list_authorized_dashboards` filter assets inside DuckDB via `JOIN` against `user_data.portal_permissions` (`principal IN (...) OR principal = 'SELECT_ALL_USERS'`).
@@ -43,20 +44,20 @@ graph TD
 - `get_utilization_insights` aggregates DAU/WAU/MAU, department activity, top assets, zero-result search gaps, and 14-day daily trends.
 - `enqueue_databricks_utilization_sync` queues JSON snapshots into `user_data.pending_sync` for asynchronous write-back to `data_governance.dictionary_cache.portal_utilization_events`, alongside direct CSV export (`GET /api/v1/admin/analytics/export.csv`).
 
-### 5. Frontend SPA & Editorial Design System (`frontend/`, `scripts/build_frontend.mjs`)
-- React 18 + TypeScript single-page application served from FastAPI (`frontend/dist/`), styled with shared editorial tokens (`colors_and_type.css` + `portal.css`), bilingual EN/FR i18n (`frontend/src/i18n.ts` and `locale/{en,fr}.json`), and dual Vite / zero-dependency offline build support (`scripts/build_frontend.mjs`).
+### 5. Frontend SPA, Versioned Branding & Editorial Design System (`frontend/`, `locale/`, `src/services/branding.py`)
+- React 18 + TypeScript single-page application served from FastAPI (`frontend/dist/`), styled with shared editorial light & dark WCAG 2.1 AA tokens (`colors_and_type.css` + `portal.css`), canonical `locale/{en,fr}.json` compiled into `frontend/src/generated_messages.ts` by `scripts/build_frontend.mjs`, `System`/`Light`/`Dark` theme switcher (`user_data.user_settings`), and versioned company branding (`GET /api/v1/brand/active`, magic-byte-verified logo uploads, WCAG contrast checks).
 
 ## Repository Map
 
 | Path | Role |
 | :--- | :--- |
-| `src/main.py` | FastAPI app initialization, lifespan, `SecurityHeadersMiddleware`, CORS, static & SPA fallback. |
+| `src/main.py` | FastAPI app initialization, lifespan, `SecurityHeadersMiddleware` (with `X-Correlation-ID`), CORS, static & SPA fallback. |
 | `src/config.py` | Dynamic environment variable getters and defaults. |
-| `src/auth.py` | Entra ID JWT validation, Graph overage, `MOCK_PERSONAS`, `get_current_user`, `require_admin`. |
-| `src/db.py` | Thread-safe DuckDB connection manager, `user_data.*` DDL/seeding, push-down RBAC, catalog CRUD. |
+| `src/auth.py` | Entra ID JWT validation, Graph overage, `MOCK_PERSONAS`, `MOCK_ROLE_TOKENS`, `get_current_user`, `require_admin`, `require_admin_role`. |
+| `src/db.py` | Thread-safe DuckDB connection manager, `user_data.*` DDL/seeding, push-down RBAC, catalog CRUD, branding & audit tables. |
 | `src/models.py` | Pydantic v2 request/response schemas. |
-| `src/routers/` | `health.py`, `auth_router.py`, `portal.py`, `admin.py`. |
-| `src/services/` | `dd_client.py`, `pbi_sync.py`, `assistant.py`, `analytics.py`. |
+| `src/routers/` | `health.py`, `auth_router.py`, `brand.py`, `portal.py`, `admin.py`. |
+| `src/services/` | `dd_client.py`, `pbi_sync.py`, `assistant.py`, `analytics.py`, `branding.py`, `admin_audit.py`, `session_store.py`, `demo_handoff.py`. |
 | `frontend/` | React/TypeScript SPA (`src/`), design tokens & static assets (`public/`), build output (`dist/`). |
 | `locale/` | Bilingual `en.json` and `fr.json` translation dictionaries. |
 | `scripts/build_frontend.mjs` | Vite wrapper + zero-dependency offline TSX transpiler and lightweight React DOM runtime. |
@@ -75,4 +76,4 @@ graph TD
 - [Frontend SPA, Build Pipeline & i18n](docs/architecture/frontend-and-i18n.md)
 - [Kubernetes & Security Topology](docs/architecture/kubernetes-and-security.md)
 - [Accessibility Guide (WCAG 2.1 AA)](docs/accessibility.md)
-- [Architecture Decision Records (ADRs)](docs/decisions/README.md)
+- [Architecture Decision Records (ADRs)](docs/decisions/README.md) ([ADR-007](docs/decisions/ADR-007-production-entra-sso-and-oidc-gateway.md), [ADR-008](docs/decisions/ADR-008-company-branding-and-admin-api.md))

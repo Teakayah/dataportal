@@ -11,7 +11,8 @@ from fastapi.staticfiles import StaticFiles
 
 from src.config import BASE_DIR, get_allowed_origins, get_environment
 from src.db import get_connection
-from src.routers import admin, auth_router, health, portal
+from src.routers import admin, auth_router, brand, health, portal
+from src.services.admin_audit import normalize_correlation_id
 
 _SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),
@@ -38,20 +39,35 @@ class SecurityHeadersMiddleware:
         self._app = app
 
     async def __call__(self, scope, receive, send) -> None:
-        """Intercept HTTP response start messages to append ``_SECURITY_HEADERS``."""
+        """Intercept HTTP response start messages to append ``_SECURITY_HEADERS`` and ``X-Correlation-ID``."""
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
+
+        path = scope.get("path", "")
+        correlation_id: str | None = None
+        if path.startswith("/api/v1/admin"):
+            raw_cid = None
+            for k, v in scope.get("headers", []):
+                if k.lower() == b"x-correlation-id":
+                    raw_cid = v.decode("latin-1")
+                    break
+            correlation_id = normalize_correlation_id(raw_cid)
+            scope.setdefault("state", {})["correlation_id"] = correlation_id
 
         async def _patched_send(message) -> None:
             """Append ``_SECURITY_HEADERS`` (and dynamic HSTS in prod) to HTTP responses."""
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
-                headers.extend(_SECURITY_HEADERS)
+                existing_names = {k.lower() for k, _ in headers}
+                for hdr_name, hdr_val in _SECURITY_HEADERS:
+                    if hdr_name.lower() not in existing_names:
+                        headers.append((hdr_name, hdr_val))
+                        existing_names.add(hdr_name.lower())
+                if correlation_id and b"x-correlation-id" not in existing_names:
+                    headers.append((b"x-correlation-id", correlation_id.encode("ascii")))
                 # Evaluate dynamically so runtime env overrides take effect immediately.
-                if get_environment() == "production" and not any(
-                    k.lower() == b"strict-transport-security" for k, _ in headers
-                ):
+                if get_environment() == "production" and b"strict-transport-security" not in existing_names:
                     headers.append(
                         (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
                     )
@@ -85,11 +101,21 @@ app.add_middleware(
     allow_origins=_allowed_origins,
     allow_credentials=bool(_allowed_origins) and "*" not in _allowed_origins,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept", "X-Simulate-Groups", "X-CSRF-Token"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Accept",
+        "X-Simulate-Groups",
+        "X-CSRF-Token",
+        "X-Correlation-ID",
+        "X-Target-Environment",
+        "Idempotency-Key",
+    ],
 )
 
 app.include_router(health.router)
 app.include_router(auth_router.router)
+app.include_router(brand.router)
 app.include_router(portal.router)
 app.include_router(admin.router)
 

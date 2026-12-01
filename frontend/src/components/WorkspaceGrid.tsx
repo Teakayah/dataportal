@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { formatGroupList, formatTableTitle, t } from "../i18n";
+import { formatDomain, formatGroupList, formatNumber, formatReportType, formatTableTitle, t } from "../i18n";
 import type { DashboardOut, Locale, WorkspaceOut } from "../types";
 import { Icon } from "./Icon";
 
@@ -55,11 +55,11 @@ export function WorkspaceGrid({
   });
 
   return (
-    <section aria-label="Power BI workspaces and dashboards">
+    <section aria-label={t(locale, "a11y.workspaces_section")}>
       <div className="section-header">
         <div>
           <div className="eyebrow" style={{ marginBottom: 4 }}>
-            § Your dashboards &amp; workspaces
+            {t(locale, "workspaces.eyebrow")}
           </div>
           <h1 className="h2" style={{ margin: 0, fontSize: 36 }}>
             {t(locale, "workspaces.title")}
@@ -80,7 +80,7 @@ export function WorkspaceGrid({
             type="checkbox"
             checked={includeDiscoverable}
             onChange={(e) => onToggleDiscoverable(e.target.checked)}
-            style={{ accentColor: "#B8362A" }}
+            style={{ accentColor: "var(--accent)" }}
           />
           <span>{t(locale, "workspaces.show_discoverable")}</span>
         </label>
@@ -102,13 +102,13 @@ export function WorkspaceGrid({
               setSelectedWorkspaceId("All");
             }}
           >
-            {dom}
+            {dom === "All" ? t(locale, "workspaces.all_domains") : formatDomain(locale, dom)}
           </button>
         ))}
       </div>
 
       <h2 className="eyebrow" style={{ margin: "0 0 12px" }}>
-        Workspaces ({filteredWorkspaces.length})
+        {t(locale, "workspaces.workspaces_heading", { count: formatNumber(locale, filteredWorkspaces.length) })}
       </h2>
       <div className="card-grid" style={{ marginBottom: 40 }}>
         {filteredWorkspaces.map((w) => (
@@ -125,7 +125,7 @@ export function WorkspaceGrid({
                 marginBottom: 10,
               }}
             >
-              <span className="eyebrow">{w.domain}</span>
+              <span className="eyebrow">{formatDomain(locale, w.domain)}</span>
               <span className={`badge ${w.has_access ? "granted" : "restricted"}`}>
                 <Icon name={w.has_access ? "check" : "lock"} size={11} />
                 <span>
@@ -147,14 +147,22 @@ export function WorkspaceGrid({
               style={{ fontSize: 12, color: "var(--ink-60)", marginBottom: 14, display: "grid", gap: 3 }}
             >
               <div>
-                Owner: {w.steward_email} · {w.dashboard_count} dashboards
+                {t(
+                  locale,
+                  w.dashboard_count === 1
+                    ? "workspaces.owner_dashboards_one"
+                    : "workspaces.owner_dashboards_many",
+                  { owner: w.steward_email, count: formatNumber(locale, w.dashboard_count) }
+                )}
               </div>
               <div>
                 {w.has_access
-                  ? `Shared with: ${formatGroupList(w.granted_via)}`
+                  ? t(locale, "workspaces.shared_with", { groups: formatGroupList(locale, w.granted_via) })
                   : w.required_groups && w.required_groups.length > 0
-                  ? `Steward review required (${formatGroupList(w.required_groups)})`
-                  : "Steward review required"}
+                  ? t(locale, "workspaces.steward_review_with_groups", {
+                      groups: formatGroupList(locale, w.required_groups),
+                    })
+                  : t(locale, "workspaces.steward_review_required")}
               </div>
             </div>
 
@@ -167,7 +175,7 @@ export function WorkspaceGrid({
                     onClick={() => onOpenWorkspace(w)}
                   >
                     <Icon name="external" size={13} />
-                    <span>Open workspace</span>
+                    <span>{t(locale, "workspaces.open_workspace")}</span>
                   </button>
                   <button
                     type="button"
@@ -181,7 +189,9 @@ export function WorkspaceGrid({
                   >
                     <Icon name="filter" size={13} />
                     <span>
-                      {selectedWorkspaceId === w.workspace_id ? "Show all" : "Filter reports"}
+                      {selectedWorkspaceId === w.workspace_id
+                        ? t(locale, "workspaces.show_all")
+                        : t(locale, "workspaces.filter_reports")}
                     </span>
                   </button>
                 </>
@@ -202,7 +212,7 @@ export function WorkspaceGrid({
                 aria-pressed={w.is_pinned ? "true" : "false"}
                 onClick={() => onPin("workspace", w.workspace_id, !w.is_pinned)}
               >
-                <Icon name="pin" size={13} color={w.is_pinned ? "#B8362A" : undefined} />
+                <Icon name="pin" size={13} color={w.is_pinned ? "var(--accent)" : undefined} />
                 <span>{w.is_pinned ? t(locale, "workspaces.pinned") : t(locale, "workspaces.pin")}</span>
               </button>
             </div>
@@ -219,7 +229,7 @@ export function WorkspaceGrid({
         }}
       >
         <h2 className="eyebrow" style={{ margin: 0 }}>
-          Power BI dashboards &amp; reports ({filteredDashboards.length})
+          {t(locale, "workspaces.dashboards_heading", { count: formatNumber(locale, filteredDashboards.length) })}
         </h2>
         {selectedWorkspaceId !== "All" ? (
           <button
@@ -227,7 +237,7 @@ export function WorkspaceGrid({
             className="btn ghost sm"
             onClick={() => setSelectedWorkspaceId("All")}
           >
-            Clear workspace filter
+            {t(locale, "workspaces.clear_workspace_filter")}
           </button>
         ) : null}
       </div>
@@ -248,7 +258,7 @@ export function WorkspaceGrid({
               }}
             >
               <span className="eyebrow">
-                {d.domain} · {d.report_type}
+                {formatDomain(locale, d.domain)} · {formatReportType(locale, d.report_type)}
               </span>
               <span className={`badge ${d.has_access ? "granted" : "restricted"}`}>
                 <Icon name={d.has_access ? "check" : "lock"} size={11} />
@@ -264,7 +274,10 @@ export function WorkspaceGrid({
               {d.name}
             </h3>
             <div className="meta" style={{ marginBottom: 8 }}>
-              {d.workspace_name || d.workspace_id} · Refreshes {d.refresh_cadence}
+              {t(locale, "workspaces.refreshes", {
+                workspace: d.workspace_name || d.workspace_id,
+                cadence: d.refresh_cadence,
+              })}
             </div>
             <p className="p-small" style={{ margin: "0 0 12px" }}>
               {d.description}
@@ -273,7 +286,7 @@ export function WorkspaceGrid({
             {d.linked_tables.length > 0 ? (
               <div style={{ marginBottom: 14 }}>
                 <div className="meta" style={{ marginBottom: 6 }}>
-                  Underlying dataset definitions:
+                  {t(locale, "workspaces.underlying_definitions")}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {d.linked_tables.map((tbl) => (
@@ -315,7 +328,7 @@ export function WorkspaceGrid({
                 aria-pressed={d.is_pinned ? "true" : "false"}
                 onClick={() => onPin("dashboard", d.dashboard_id, !d.is_pinned)}
               >
-                <Icon name="pin" size={13} color={d.is_pinned ? "#B8362A" : undefined} />
+                <Icon name="pin" size={13} color={d.is_pinned ? "var(--accent)" : undefined} />
                 <span>{d.is_pinned ? t(locale, "workspaces.pinned") : t(locale, "workspaces.pin")}</span>
               </button>
             </div>

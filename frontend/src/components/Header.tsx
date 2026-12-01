@@ -1,7 +1,7 @@
 import React from "react";
 import { safeHref } from "../api";
-import { t } from "../i18n";
-import type { Locale, PortalTab, UserProfile } from "../types";
+import { formatShelfDepartment, t } from "../i18n";
+import type { BrandProfile, Locale, PortalTab, ThemeMode, UserProfile } from "../types";
 import { Icon } from "./Icon";
 
 /** Props for the sticky authenticated {@link Header} navigation bar. */
@@ -11,6 +11,9 @@ export interface HeaderProps {
   onSelectTab: (tab: PortalTab) => void;
   locale: Locale;
   onToggleLocale: () => void;
+  themeMode: ThemeMode;
+  onChangeTheme: (mode: ThemeMode) => void;
+  brandProfile: BrandProfile | null;
   ddAppUrl: string;
   onOpenDictionary: () => void;
   simulatorOpen: boolean;
@@ -20,7 +23,7 @@ export interface HeaderProps {
 
 /**
  * Renders the top sticky portal header containing brand navigation, primary
- * section links, locale toggle, admin role-preview trigger, and sign-out action.
+ * section links, theme & locale toggles, admin role-preview trigger, and sign-out action.
  */
 export function Header({
   user,
@@ -28,6 +31,9 @@ export function Header({
   onSelectTab,
   locale,
   onToggleLocale,
+  themeMode,
+  onChangeTheme,
+  brandProfile,
   ddAppUrl,
   onOpenDictionary,
   simulatorOpen,
@@ -41,6 +47,20 @@ export function Header({
     { id: "assistant", idx: "04", label: t(locale, "nav.assistant") },
   ];
 
+  const logoSrc = safeHref(brandProfile?.logo_url) || "/logo-mark.svg";
+  const logoAlt =
+    locale === "fr"
+      ? brandProfile?.logo_alt_fr || t(locale, "app.title")
+      : brandProfile?.logo_alt_en || t(locale, "app.title");
+  const isCustomBrand = Boolean(brandProfile && brandProfile.logo_url !== "/logo-mark.svg");
+  const canAccessStewardship =
+    user.is_admin ||
+    Boolean(
+      user.roles?.some((r) =>
+        ["operations_viewer", "service_operator", "brand_administrator", "access_approver", "admin"].includes(r)
+      )
+    );
+
   return (
     <header className="portal-header">
       <div className="portal-header-inner">
@@ -52,8 +72,22 @@ export function Header({
             onSelectTab("overview");
           }}
         >
-          <img src="/logo-mark.svg" alt="" aria-hidden="true" style={{ height: 26 }} />
-          <span className="brand-wordmark">{t(locale, "app.title")}</span>
+          <img
+            src={logoSrc}
+            alt={isCustomBrand ? logoAlt : ""}
+            aria-hidden={isCustomBrand ? undefined : "true"}
+            style={{ height: 26, maxWidth: 120, objectFit: "contain" }}
+            onError={(e) => {
+              if (!e.currentTarget.src.endsWith("/logo-mark.svg")) {
+                e.currentTarget.src = "/logo-mark.svg";
+              }
+            }}
+          />
+          <span className="brand-wordmark">
+            {brandProfile && brandProfile.company_name !== "Data Platform"
+              ? brandProfile.company_name
+              : t(locale, "app.title")}
+          </span>
         </a>
 
         <nav className="portal-nav" aria-label={t(locale, "a11y.primary_nav")}>
@@ -86,7 +120,7 @@ export function Header({
             </a>
           ) : null}
 
-          {user.is_admin ? (
+          {canAccessStewardship ? (
             <button
               type="button"
               className={`nav-tab ${activeTab === "admin" ? "active" : ""}`}
@@ -100,13 +134,28 @@ export function Header({
         </nav>
 
         <div className="header-actions">
-          <span className="badge info header-dept-pill">{user.department}</span>
+          <span className="badge info header-dept-pill">
+            {formatShelfDepartment(locale, user.department)}
+          </span>
+
+          <div className="theme-switch" role="group" aria-label={t(locale, "theme.aria_group")}>
+            {(["system", "light", "dark"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={themeMode === mode ? "true" : "false"}
+                onClick={() => onChangeTheme(mode)}
+              >
+                {t(locale, `theme.${mode}`)}
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"
             className="btn sec sm"
             onClick={onToggleLocale}
-            aria-label="Toggle language"
+            aria-label={t(locale, "a11y.toggle_language")}
           >
             <span className="mono">{locale.toUpperCase()}</span>
           </button>
@@ -116,12 +165,16 @@ export function Header({
               type="button"
               className={`btn sm ${simulatorOpen || user.is_simulating ? "accent" : "sec"}`}
               onClick={onToggleSimulator}
-              aria-label="Simulate access"
+              aria-label={t(locale, "a11y.simulate_access")}
               aria-expanded={simulatorOpen || user.is_simulating ? "true" : "false"}
               aria-controls={simulatorOpen || user.is_simulating ? "role-simulator-bar" : undefined}
             >
               <Icon name="user" size={13} />
-              <span>{user.is_simulating ? "Previewing role" : "Preview role"}</span>
+              <span>
+                {user.is_simulating
+                  ? t(locale, "simulator.previewing_role")
+                  : t(locale, "simulator.preview_role")}
+              </span>
             </button>
           ) : null}
 

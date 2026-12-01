@@ -1,6 +1,7 @@
 import React from "react";
-import { t } from "../i18n";
-import type { Locale, MockPersona } from "../types";
+import { safeHref } from "../api";
+import { formatShelfDepartment, t } from "../i18n";
+import type { BrandProfile, Locale, MockPersona, ThemeMode } from "../types";
 import { BackgroundAnimation } from "./BackgroundAnimation";
 import { Icon } from "./Icon";
 
@@ -9,6 +10,9 @@ export interface SignInViewProps {
   personas: MockPersona[];
   locale: Locale;
   onToggleLocale: () => void;
+  themeMode: ThemeMode;
+  onChangeTheme: (mode: ThemeMode) => void;
+  brandProfile: BrandProfile | null;
   onSelectPersona: (personaId: string) => void;
   mockAuthEnabled?: boolean;
   oidcEnabled?: boolean;
@@ -24,6 +28,9 @@ export function SignInView({
   personas,
   locale,
   onToggleLocale,
+  themeMode,
+  onChangeTheme,
+  brandProfile,
   onSelectPersona,
   mockAuthEnabled,
   oidcEnabled: _oidcEnabled,
@@ -36,8 +43,21 @@ export function SignInView({
       onSelectPersona("admin");
       return;
     }
-    window.location.assign("/api/v1/auth/login");
+    const currentPath = `${window.location.pathname}${window.location.search}`;
+    const returnParam = currentPath && currentPath !== "/" ? `?return_to=${encodeURIComponent(currentPath)}` : "";
+    window.location.assign(`/api/v1/auth/login${returnParam}`);
   };
+
+  const logoSrc = safeHref(brandProfile?.logo_url) || "/logo-mark.svg";
+  const logoAlt =
+    locale === "fr"
+      ? brandProfile?.logo_alt_fr || t(locale, "app.title")
+      : brandProfile?.logo_alt_en || t(locale, "app.title");
+  const isCustomBrand = Boolean(brandProfile && brandProfile.logo_url !== "/logo-mark.svg");
+  const brandTitle =
+    brandProfile && brandProfile.company_name !== "Data Platform"
+      ? brandProfile.company_name
+      : t(locale, "app.title");
 
   return (
     <div className="portal-shell">
@@ -49,20 +69,42 @@ export function SignInView({
       <header className="portal-header">
         <div className="portal-header-inner">
           <div className="brand-link">
-            <img src="/logo-mark.svg" alt="" aria-hidden="true" style={{ height: 28 }} />
-            <span className="brand-wordmark">{t(locale, "app.title")}</span>
+            <img
+              src={logoSrc}
+              alt={isCustomBrand ? logoAlt : ""}
+              aria-hidden={isCustomBrand ? undefined : "true"}
+              style={{ height: 28, maxWidth: 120, objectFit: "contain" }}
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith("/logo-mark.svg")) {
+                  e.currentTarget.src = "/logo-mark.svg";
+                }
+              }}
+            />
+            <span className="brand-wordmark">{brandTitle}</span>
             <span className="brand-pill">{t(locale, "app.badge")}</span>
           </div>
           <div className="header-actions">
+            <div className="theme-switch" role="group" aria-label={t(locale, "theme.aria_group")}>
+              {(["system", "light", "dark"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={themeMode === mode ? "true" : "false"}
+                  onClick={() => onChangeTheme(mode)}
+                >
+                  {t(locale, `theme.${mode}`)}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               className="btn sec sm"
               onClick={onToggleLocale}
-              aria-label="Toggle language"
+              aria-label={t(locale, "a11y.toggle_language")}
             >
               <span className="mono">{locale.toUpperCase()}</span>
             </button>
-            <span className="meta">Your unified data &amp; reporting home</span>
+            <span className="meta header-user-name">{t(locale, "app.tagline")}</span>
           </div>
         </div>
       </header>
@@ -71,9 +113,14 @@ export function SignInView({
         <div className="signin-hero-grid">
           <section className="hero-banner" style={{ marginBottom: 0 }}>
             <img
-              src="/logo-wordmark.svg"
-              alt="Data Portal"
-              style={{ height: 48, marginBottom: 24 }}
+              src={isCustomBrand ? logoSrc : "/logo-wordmark.svg"}
+              alt={isCustomBrand ? logoAlt : brandTitle}
+              style={{ height: 48, maxWidth: 260, objectFit: "contain", marginBottom: 24 }}
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith("/logo-wordmark.svg")) {
+                  e.currentTarget.src = "/logo-wordmark.svg";
+                }
+              }}
             />
             <div className="eyebrow" style={{ marginBottom: 12 }}>
               {t(locale, "auth.eyebrow")}
@@ -87,22 +134,22 @@ export function SignInView({
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
               <span className="badge granted">
                 <Icon name="barChart" size={12} />
-                <span>Power BI Dashboards</span>
+                <span>{t(locale, "auth.badge_dashboards")}</span>
               </span>
               <span className="badge info">
                 <Icon name="book" size={12} />
-                <span>Business Data Dictionary</span>
+                <span>{t(locale, "auth.badge_dictionary")}</span>
               </span>
               <span className="badge accent">
                 <Icon name="compass" size={12} />
-                <span>Guided Metric Discovery</span>
+                <span>{t(locale, "auth.badge_discovery")}</span>
               </span>
             </div>
           </section>
 
           <aside className="card-surface featured" aria-labelledby="signin-panel-heading">
             <div className="eyebrow" style={{ marginBottom: 8 }}>
-              Sign in
+              {t(locale, "auth.sign_in_eyebrow")}
             </div>
             <h2 id="signin-panel-heading" className="h3" style={{ margin: "0 0 14px", fontSize: 26 }}>
               {t(locale, "auth.sign_in_entra")}
@@ -152,10 +199,10 @@ export function SignInView({
                     >
                       <div>
                         <div style={{ fontWeight: 600, fontSize: 14 }}>
-                          {p.name} · {p.label}
+                          {p.name} · {formatShelfDepartment(locale, p.label)}
                         </div>
                         <div style={{ fontSize: 12, color: "var(--ink-60)", fontWeight: 400 }}>
-                          {p.department} — {p.description}
+                          {formatShelfDepartment(locale, p.department)} — {p.description}
                         </div>
                       </div>
                       <Icon name="arrow" size={14} />
@@ -167,7 +214,7 @@ export function SignInView({
           </aside>
         </div>
 
-        <section style={{ marginTop: 48 }} aria-label="Product overview">
+        <section style={{ marginTop: 48 }} aria-label={t(locale, "a11y.product_overview")}>
           <div className="eyebrow" style={{ marginBottom: 6 }}>
             {t(locale, "pillar.section_eyebrow")}
           </div>
@@ -177,7 +224,7 @@ export function SignInView({
 
           <div className="product-pillars-grid">
             <article className="pillar-card">
-              <div className="pillar-index mono">01 · Power BI</div>
+              <div className="pillar-index mono">{t(locale, "auth.pillar_label_1")}</div>
               <h3 className="h4" style={{ margin: "6px 0 8px" }}>
                 {t(locale, "pillar.1.title")}
               </h3>
@@ -187,7 +234,7 @@ export function SignInView({
             </article>
 
             <article className="pillar-card">
-              <div className="pillar-index mono">02 · Data Dictionary</div>
+              <div className="pillar-index mono">{t(locale, "auth.pillar_label_2")}</div>
               <h3 className="h4" style={{ margin: "6px 0 8px" }}>
                 {t(locale, "pillar.2.title")}
               </h3>
@@ -197,7 +244,7 @@ export function SignInView({
             </article>
 
             <article className="pillar-card">
-              <div className="pillar-index mono">03 · Guided Helper</div>
+              <div className="pillar-index mono">{t(locale, "auth.pillar_label_3")}</div>
               <h3 className="h4" style={{ margin: "6px 0 8px" }}>
                 {t(locale, "pillar.3.title")}
               </h3>
@@ -211,9 +258,7 @@ export function SignInView({
 
       <footer className="portal-footer">
         <div className="portal-footer-inner">
-          <span>
-            Data Portal — Your organization&apos;s home for business reporting &amp; trusted data definitions
-          </span>
+          <span>{t(locale, "app.footer_signin")}</span>
           <span>{t(locale, "app.companion")}</span>
         </div>
       </footer>

@@ -243,6 +243,110 @@ def _init_schema_and_seed(conn: duckdb.DuckDBPyConnection) -> None:
         """
     )
 
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_data.brand_profiles (
+            version            INTEGER PRIMARY KEY,
+            company_name       VARCHAR NOT NULL,
+            logo_url           VARCHAR NOT NULL,
+            logo_alt_en        VARCHAR NOT NULL,
+            logo_alt_fr        VARCHAR NOT NULL,
+            default_theme_mode VARCHAR NOT NULL DEFAULT 'system',
+            light_tokens_json  VARCHAR NOT NULL,
+            dark_tokens_json   VARCHAR NOT NULL,
+            is_active          BOOLEAN NOT NULL DEFAULT FALSE,
+            published_by       VARCHAR NOT NULL,
+            published_at       VARCHAR NOT NULL
+        )
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_data.brand_logos (
+            asset_id           VARCHAR PRIMARY KEY,
+            content_type       VARCHAR NOT NULL,
+            data               BLOB NOT NULL,
+            alt_en             VARCHAR NOT NULL,
+            alt_fr             VARCHAR NOT NULL,
+            uploaded_by        VARCHAR NOT NULL,
+            created_at         VARCHAR NOT NULL
+        )
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_data.user_settings (
+            user_oid           VARCHAR PRIMARY KEY,
+            theme_mode         VARCHAR NOT NULL DEFAULT 'system',
+            updated_at         VARCHAR NOT NULL
+        )
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_data.admin_audit_log (
+            event_id           VARCHAR PRIMARY KEY,
+            correlation_id     VARCHAR NOT NULL,
+            service            VARCHAR NOT NULL,
+            environment        VARCHAR NOT NULL,
+            actor_email        VARCHAR NOT NULL,
+            actor_role         VARCHAR NOT NULL,
+            action             VARCHAR NOT NULL,
+            resource           VARCHAR NOT NULL,
+            outcome            VARCHAR NOT NULL,
+            created_at         VARCHAR NOT NULL,
+            details_json       VARCHAR NOT NULL
+        )
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_data.admin_idempotency (
+            idempotency_key    VARCHAR NOT NULL,
+            actor_oid          VARCHAR NOT NULL,
+            action             VARCHAR NOT NULL,
+            request_hash       VARCHAR NOT NULL,
+            status_code        INTEGER NOT NULL,
+            response_json      VARCHAR NOT NULL,
+            created_at         VARCHAR NOT NULL,
+            PRIMARY KEY (idempotency_key, actor_oid, action)
+        )
+        """
+    )
+
+    brand_count = conn.execute("SELECT COUNT(*) FROM user_data.brand_profiles").fetchone()[0]
+    if brand_count == 0:
+        from src.services.branding import (
+            DEFAULT_COMPANY_NAME,
+            DEFAULT_DARK_TOKENS,
+            DEFAULT_LIGHT_TOKENS,
+            DEFAULT_LOGO_ALT_EN,
+            DEFAULT_LOGO_ALT_FR,
+            DEFAULT_LOGO_URL,
+            DEFAULT_THEME_MODE,
+        )
+
+        conn.execute(
+            """
+            INSERT INTO user_data.brand_profiles
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, TRUE, 'system', ?)
+            """,
+            [
+                DEFAULT_COMPANY_NAME,
+                DEFAULT_LOGO_URL,
+                DEFAULT_LOGO_ALT_EN,
+                DEFAULT_LOGO_ALT_FR,
+                DEFAULT_THEME_MODE,
+                json.dumps(DEFAULT_LIGHT_TOKENS),
+                json.dumps(DEFAULT_DARK_TOKENS),
+                _utc_iso(),
+            ],
+        )
+
     if is_demo_mode():
         count_ws = conn.execute("SELECT COUNT(*) FROM user_data.portal_workspaces").fetchone()[0]
         if count_ws == 0:
@@ -1639,3 +1743,66 @@ def list_all_known_groups() -> list[str]:
     for r in rows:
         base.add(r[0])
     return sorted(base)
+
+
+def get_user_theme_mode(user_oid: str) -> Optional[str]:
+    """Return the persisted ``theme_mode`` (``'system' | 'light' | 'dark'``) for ``user_oid``, or ``None``."""
+    conn = get_connection()
+    with _DB_LOCK:
+        row = conn.execute(
+            "SELECT theme_mode FROM user_data.user_settings WHERE user_oid = ?",
+            [user_oid],
+        ).fetchone()
+    return str(row[0]) if row else None
+
+
+def set_user_theme_mode(user_oid: str, theme_mode: str) -> str:
+    """Persist ``theme_mode`` for ``user_oid`` and return the normalized mode."""
+    normalized = theme_mode.strip().lower()
+    if normalized not in {"system", "light", "dark"}:
+        raise ValueError("theme_mode must be 'system', 'light', or 'dark'.")
+    conn = get_connection()
+    now_iso = _utc_iso()
+    with _DB_LOCK:
+        conn.execute(
+            """
+            INSERT INTO user_data.user_settings (user_oid, theme_mode, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (user_oid) DO UPDATE SET
+                theme_mode = excluded.theme_mode,
+                updated_at = excluded.updated_at
+            """,
+            [user_oid, normalized, now_iso],
+        )
+    return normalized
+
+
+def get_portal_status_metrics() -> dict[str, Any]:
+    """Return operational metrics and latest sync timestamp for ``GET /api/v1/admin/status``."""
+    conn = get_connection()
+    with _DB_LOCK:
+        conn.execute("SELECT 1").fetchone()
+        ws_count = conn.execute("SELECT COUNT(*) FROM user_data.portal_workspaces").fetchone()[0]
+        db_count = conn.execute("SELECT COUNT(*) FROM user_data.portal_dashboards").fetchone()[0]
+        pending_reqs = conn.execute(
+            "SELECT COUNT(*) FROM user_data.access_requests WHERE status = 'pending'"
+        ).fetchone()[0]
+        pending_sync = conn.execute(
+            "SELECT COUNT(*) FROM user_data.pending_sync WHERE status IN ('pending', 'queued')"
+        ).fetchone()[0]
+        last_sync_row = conn.execute(
+            "SELECT MAX(last_synced_at) FROM user_data.portal_workspaces WHERE last_synced_at IS NOT NULL"
+        ).fetchone()
+        brand_row = conn.execute(
+            "SELECT version FROM user_data.brand_profiles WHERE is_active = TRUE ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+    return {
+        "last_successful_sync_at": last_sync_row[0] if last_sync_row else None,
+        "metrics": {
+            "workspaces_count": int(ws_count or 0),
+            "dashboards_count": int(db_count or 0),
+            "pending_access_requests": int(pending_reqs or 0),
+            "pending_sync_queue": int(pending_sync or 0),
+            "active_brand_version": int(brand_row[0]) if brand_row else 1,
+        },
+    }

@@ -11,12 +11,14 @@ from src.db import (
     create_access_request,
     delete_preference,
     get_user_preferences,
+    get_user_theme_mode,
     is_portal_asset_visible,
     list_access_requests,
     list_all_known_groups,
     list_announcements_for_groups,
     list_authorized_dashboards,
     list_authorized_workspaces,
+    set_user_theme_mode,
     upsert_preference,
 )
 from src.models import (
@@ -29,6 +31,7 @@ from src.models import (
     DictionaryTableDetail,
     EventRequest,
     PreferenceRequest,
+    ThemePreferenceRequest,
     UnifiedSearchResponse,
     WorkspaceOut,
 )
@@ -139,7 +142,18 @@ async def bootstrap(
             "last_synced": last_synced,
         },
         available_groups=list_all_known_groups() if user.is_admin else [],
+        theme_mode=get_user_theme_mode(user.oid),
     )
+
+
+@router.put("/theme")
+async def update_user_theme(
+    payload: ThemePreferenceRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Persist the caller's preferred theme mode (``system``, ``light``, or ``dark``)."""
+    mode = set_user_theme_mode(user.oid, payload.theme_mode)
+    return {"theme_mode": mode}
 
 
 @router.get("/workspaces", response_model=list[WorkspaceOut])
