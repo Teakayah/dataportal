@@ -33,6 +33,7 @@ from src.models import (
     WorkspaceOut,
 )
 from src.services.analytics import record_event
+from src.services.demo_handoff import HANDOFF_PATH, get_handoff_secret
 from src.services.assistant import answer_where_to_find
 from src.services.dd_client import (
     get_table_detail,
@@ -122,6 +123,7 @@ async def bootstrap(
     return BootstrapResponse(
         user=user.to_profile(),
         dd_app_url=get_dd_app_url(),
+        dd_handoff_url=HANDOFF_PATH if get_handoff_secret() and not user.is_simulating else None,
         workspaces=workspaces,
         dashboards=dashboards,
         tables=tables or [],

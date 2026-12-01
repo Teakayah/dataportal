@@ -317,6 +317,7 @@ class BootstrapResponse(BaseModel):
 
     user: UserProfile
     dd_app_url: str
+    dd_handoff_url: str | None = None
     dictionary_catalog_available: bool = True
     workspaces: list[WorkspaceOut]
     dashboards: list[DashboardOut]

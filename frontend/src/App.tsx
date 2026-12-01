@@ -10,7 +10,7 @@ import { SignInView } from "./components/SignInView";
 import { SimulatorBar } from "./components/SimulatorBar";
 import { UnifiedSearch } from "./components/UnifiedSearch";
 import { WorkspaceGrid } from "./components/WorkspaceGrid";
-import { formatTableTitle, t } from "./i18n";
+import { formatShelfDepartment, formatTableTitle, t } from "./i18n";
 import type {
   AccessRequestOut,
   AuthConfigResponse,
@@ -24,6 +24,15 @@ import type {
   UtilizationAnalytics,
   WorkspaceOut,
 } from "./types";
+
+function returnToDictionary(handoffUrl?: string | null) {
+  const current = new URLSearchParams(window.location.search);
+  if (!handoffUrl || current.get("open_dictionary") !== "1") return;
+  const query = new URLSearchParams();
+  const table = current.get("table");
+  if (table) query.set("table", table);
+  window.location.replace(query.size ? `${handoffUrl}?${query}` : handoffUrl);
+}
 
 /**
  * Root Data Portal application component managing authentication, locale state,
@@ -75,7 +84,7 @@ export function App() {
   const [accessJustification, setAccessJustification] = useState("");
   const [accessSubmitting, setAccessSubmitting] = useState(false);
 
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; isMessageKey: boolean } | null>(null);
 
   const restoreLastFocus = useCallback(() => {
     const target = lastFocusedRef.current;
@@ -85,8 +94,8 @@ export function App() {
     }
   }, []);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
+  const showToast = (message: string, isMessageKey = false) => {
+    setToast({ message, isMessageKey });
     window.setTimeout(() => setToast(null), 4000);
   };
 
@@ -121,7 +130,8 @@ export function App() {
           }
         }
         if (cfg.authenticated) {
-          await loadBootstrap(false, null);
+          const data = await loadBootstrap(false, null);
+          if (mounted) returnToDictionary(data.dd_handoff_url);
         }
       } catch {
         setStoredToken(null);
@@ -183,7 +193,8 @@ export function App() {
       setSimulatorOpen(false);
       setSearchResults(null);
       setActiveTab("overview");
-      await loadBootstrap(includeDiscoverable, null);
+      const data = await loadBootstrap(includeDiscoverable, null);
+      returnToDictionary(data.dd_handoff_url);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Sign-in failed.");
     } finally {
@@ -289,9 +300,9 @@ export function App() {
     try {
       await api.pinItem(assetType, assetId, pinned);
       await loadBootstrap(includeDiscoverable, simulatedGroups);
-      showToast(pinned ? "Pinned to your reference shelf." : "Removed from shelf.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Could not update shelf.");
+      showToast(pinned ? "shelf.toast_pinned" : "shelf.toast_removed", true);
+    } catch {
+      showToast("shelf.toast_error", true);
     }
   };
 
@@ -359,7 +370,8 @@ export function App() {
 
   const { user, workspaces, dashboards, tables, announcements, pinned_items, recent_items, stats } =
     bootstrap;
-  const safeDdAppUrl = safeHref(bootstrap.dd_app_url);
+  const dictionaryUrl = bootstrap.dd_handoff_url || bootstrap.dd_app_url;
+  const safeDdAppUrl = safeHref(dictionaryUrl);
   const safeTableDetailLink = tableDetail ? safeHref(tableDetail.dd_app_link) : null;
 
   const pinnedDashboards = dashboards.filter((d) =>
@@ -399,7 +411,7 @@ export function App() {
         onSelectTab={setActiveTab}
         locale={locale}
         onToggleLocale={() => setLocale(locale === "en" ? "fr" : "en")}
-        ddAppUrl={bootstrap.dd_app_url}
+        ddAppUrl={dictionaryUrl}
         onOpenDictionary={() => {
           api.logEvent({ event_type: "dictionary_handoff", asset_type: "app", asset_id: "datadictionary" }, simulatedGroups).catch(() => {});
         }}
@@ -427,7 +439,7 @@ export function App() {
           {toast ? (
             <div className="notice-strip" style={{ marginBottom: 24 }}>
               <Icon name="check" size={16} color="#B8362A" />
-              <span>{toast}</span>
+              <span>{toast.isMessageKey ? t(locale, toast.message) : toast.message}</span>
             </div>
           ) : null}
         </div>
@@ -717,7 +729,7 @@ export function App() {
                   </h2>
                   {pinnedDashboards.length === 0 && pinnedTables.length === 0 ? (
                     <p className="p-small" style={{ margin: 0 }}>
-                      Pin any Power BI dashboard or dataset definition to keep it on your desk.
+                      {t(locale, "shelf.empty")}
                     </p>
                   ) : (
                     <div style={{ display: "grid", gap: 10 }}>
@@ -742,7 +754,7 @@ export function App() {
                             className="btn sm sec"
                             onClick={() => handleOpenDashboard(d)}
                           >
-                            Open
+                            {t(locale, "shelf.open")}
                           </button>
                         </div>
                       ))}
@@ -772,7 +784,7 @@ export function App() {
                             type="button"
                             className="btn ghost sm"
                             onClick={() => handlePin("table", tbl.full_name, false)}
-                            aria-label={`Remove ${formatTableTitle(tbl.full_name)} from shelf`}
+                            aria-label={t(locale, "shelf.remove", { item: formatTableTitle(tbl.full_name) })}
                           >
                             <Icon name="x" size={12} />
                           </button>
@@ -784,10 +796,10 @@ export function App() {
 
                 <div className="card-surface">
                   <h2 className="eyebrow" style={{ margin: "0 0 8px" }}>
-                    Business definitions for {user.department}
+                    {t(locale, "shelf.definitions_title", { department: formatShelfDepartment(locale, user.department) })}
                   </h2>
                   <p className="p-small" style={{ margin: "0 0 12px" }}>
-                    Click any dataset to read its plain-language definition and column guide.
+                    {t(locale, "shelf.definitions_help")}
                   </p>
                   <div style={{ display: "grid", gap: 8 }}>
                     {tables.slice(0, 5).map((tbl) => (
@@ -814,7 +826,9 @@ export function App() {
                           className="btn ghost sm"
                           aria-pressed={tbl.is_pinned ? "true" : "false"}
                           onClick={() => handlePin("table", tbl.full_name, !tbl.is_pinned)}
-                          aria-label={`${tbl.is_pinned ? "Unpin" : "Pin"} ${formatTableTitle(tbl.full_name)}`}
+                          aria-label={t(locale, tbl.is_pinned ? "shelf.unpin" : "shelf.pin", {
+                            item: formatTableTitle(tbl.full_name),
+                          })}
                         >
                           <Icon
                             name="pin"
@@ -835,8 +849,8 @@ export function App() {
                     <div style={{ display: "grid", gap: 6 }}>
                       {recent_items.slice(0, 4).map((r) => (
                         <div key={`${r.asset_type}-${r.asset_id}`} style={{ fontSize: 13, color: "var(--ink-60)" }}>
-                          <span className="meta" style={{ textTransform: "capitalize" }}>
-                            {r.asset_type}:
+                          <span className="meta">
+                            {t(locale, `shelf.asset.${r.asset_type}`)}
                           </span>{" "}
                           <span style={{ color: "var(--ink-80)" }}>
                             {formatRecentLabel(r.asset_type, r.asset_id)}
@@ -903,6 +917,7 @@ export function App() {
               setActiveTab("assistant");
             }}
             ddAppUrl={bootstrap.dd_app_url}
+            ddHandoffUrl={bootstrap.dd_handoff_url}
             focusTrigger={searchFocusTrigger}
           />
         ) : null}

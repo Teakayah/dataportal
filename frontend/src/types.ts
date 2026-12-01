@@ -159,6 +159,7 @@ export interface AccessRequestOut {
 export interface BootstrapResponse {
   user: UserProfile;
   dd_app_url: string;
+  dd_handoff_url?: string | null;
   dictionary_catalog_available?: boolean;
   workspaces: WorkspaceOut[];
   dashboards: DashboardOut[];

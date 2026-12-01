@@ -26,6 +26,7 @@ export interface UnifiedSearchProps {
   onRequestAccess: (assetType: "workspace" | "dashboard", assetId: string, name: string) => void;
   onAskAssistant: (q: string) => void;
   ddAppUrl: string;
+  ddHandoffUrl?: string | null;
   focusTrigger?: number;
 }
 
@@ -55,6 +56,7 @@ export function UnifiedSearch({
   onRequestAccess,
   onAskAssistant,
   ddAppUrl,
+  ddHandoffUrl,
   focusTrigger = 0,
 }: UnifiedSearchProps) {
   const [scope, setScope] = useState<"all" | "pbi" | "tables">("all");
@@ -360,9 +362,9 @@ export function UnifiedSearch({
                               <Icon name="book" size={12} />
                               <span>Definition</span>
                             </button>
-                            {safeHref(`${ddAppUrl}/?table=${encodeURIComponent(tbl.full_name)}`) ? (
+                            {safeHref(`${ddHandoffUrl || `${ddAppUrl}/`}?table=${encodeURIComponent(tbl.full_name)}`) ? (
                               <a
-                                href={safeHref(`${ddAppUrl}/?table=${encodeURIComponent(tbl.full_name)}`)!}
+                                href={safeHref(`${ddHandoffUrl || `${ddAppUrl}/`}?table=${encodeURIComponent(tbl.full_name)}`)!}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="btn sm ghost"

@@ -10,7 +10,9 @@ import io
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import duckdb
 import httpx
@@ -20,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jose import JWTError, jwk, jwt
 
 from src import auth, config, db, main
-from src.services import analytics, assistant, dd_client, pbi_sync
+from src.services import analytics, assistant, dd_client, demo_handoff, pbi_sync
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +584,70 @@ def test_analytics_events_insights_outbox_and_csv(client):
         "timestamp",
     ]
     assert any(r[0] == ev_id for r in rows[1:])
+
+
+def test_demo_handoff_uses_signed_in_persona_and_rejects_replay(client, monkeypatch):
+    secret = "test-key-" + "x" * 32
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", secret)
+    handoff = f"/api/v1/auth/demo-handoff?table=research_org.finance.encumbrances&persona=admin"
+    assert client.get(handoff, follow_redirects=False).status_code == 401
+
+    login = client.post("/api/v1/auth/mock-login", json={"persona": "finance"})
+    assert login.status_code == 200
+    assert client.get("/api/v1/portal/bootstrap").json()["dd_handoff_url"] == demo_handoff.HANDOFF_PATH
+    response = client.get(handoff, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["cache-control"] == "no-store"
+    location = urlsplit(response.headers["location"])
+    assert location.netloc == "localhost:8501"
+    query = parse_qs(location.query)
+    assert set(query) == {"demo_handoff"}
+    code = {"code": query["demo_handoff"][0]}
+    path = f"{demo_handoff.HANDOFF_PATH}/redeem"
+    assert client.post(path, json=code).status_code == 401
+    trusted = {"X-Demo-Handoff-Key": secret}
+    redeemed = client.post(path, json=code, headers=trusted)
+    assert redeemed.status_code == 200
+    assert redeemed.json() == {
+        "persona": "finance",
+        "table": "research_org.finance.encumbrances",
+        "session": client.cookies.get("dd_portal_session"),
+    }
+    assert client.post(path, json=code, headers=trusted).status_code == 401
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert client.get(handoff, follow_redirects=False).status_code == 404
+    assert client.post(path, json=code, headers=trusted).status_code == 404
+
+
+def test_shared_demo_session_verification_and_logout(client, monkeypatch):
+    secret = "x" * 48
+    assert client.post("/api/v1/auth/mock-login", json={"persona": "finance"}).status_code == 200
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", secret)
+    assert client.get("/api/v1/auth/config").json()["authenticated"]
+    session = client.cookies.get("dd_portal_session")
+    assert session.startswith("demo-session-")
+    request = {"session": session}
+    assert client.post("/api/v1/auth/demo-session", json=request).status_code == 401
+
+    internal = {"X-Demo-Handoff-Key": secret}
+    response = client.post("/api/v1/auth/demo-session", json=request, headers=internal)
+    assert response.json() == {"persona": "finance"}
+    assert response.headers["cache-control"] == "no-store"
+    assert client.get("/api/v1/auth/me").json()["email"] == "finance.user@research-org.ca"
+
+    assert client.post("/api/v1/auth/demo-session/logout", json=request, headers=internal).status_code == 200
+    assert client.post("/api/v1/auth/demo-session", json=request, headers=internal).status_code == 401
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_demo_handoff_codes_expire(client, monkeypatch):
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", "x" * 48)
+    clock = SimpleNamespace(monotonic=lambda: 100.0)
+    monkeypatch.setattr(demo_handoff, "time", clock)
+    code = demo_handoff.issue("finance", "")
+    clock.monotonic = lambda: 160.0
+    assert demo_handoff.redeem(code, "x" * 48) is None
 
 
 def test_joint_demo_keeps_dictionary_failures_out_of_local_catalog(client, monkeypatch, tmp_path):

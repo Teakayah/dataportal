@@ -24,6 +24,7 @@ from src.config import (
     is_mock_auth_enabled,
 )
 from src.models import MockPersona, UserProfile
+from src.services import demo_handoff
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +321,11 @@ async def validate_token(
     """
     # Security invariant: mock-* tokens are accepted ONLY when is_mock_auth_enabled() is True
     # (ENVIRONMENT=development AND ENABLE_MOCK_AUTH=true).
+    if is_mock_auth_enabled() and token.startswith(demo_handoff.SESSION_PREFIX):
+        persona_key = demo_handoff.session_persona(token) if demo_handoff.get_handoff_secret() else None
+        if not persona_key:
+            raise ValueError("Expired demo session")
+        token = f"mock-{persona_key}"
     if is_mock_auth_enabled() and token.startswith("mock-"):
         persona_key = token[5:].strip().lower()
         persona = get_mock_personas().get(persona_key)

@@ -31,6 +31,27 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     "overview.open_dictionary": "Open Data Dictionary",
     "overview.open_assistant": "Not sure where to look? Ask the Guided Helper",
     "overview.tables_granted": "verified datasets",
+    "shelf.empty": "Pin any Power BI dashboard or dataset definition to keep it on your desk.",
+    "shelf.open": "Open",
+    "shelf.remove": "Remove {item} from shelf",
+    "shelf.pin": "Pin {item}",
+    "shelf.unpin": "Unpin {item}",
+    "shelf.definitions_title": "Business definitions for {department}",
+    "shelf.definitions_help": "Click any dataset to read its plain-language definition and column guide.",
+    "shelf.asset.workspace": "Workspace",
+    "shelf.asset.dashboard": "Dashboard",
+    "shelf.asset.table": "Dataset",
+    "shelf.toast_pinned": "Pinned to your reference shelf.",
+    "shelf.toast_removed": "Removed from shelf.",
+    "shelf.toast_error": "Could not update shelf.",
+    "shelf.department.finance": "Finance",
+    "shelf.department.research": "Research",
+    "shelf.department.hr": "HR",
+    "shelf.department.it": "IT",
+    "shelf.department.sales": "Sales",
+    "shelf.department.executive": "Executive",
+    "shelf.department.data_stewardship": "Data Stewardship",
+    "shelf.department.general": "General",
     "pillar.section_eyebrow": "§ How Data Portal works",
     "pillar.section_title": "Everything you need to work with data confidently",
     "pillar.1.title": "Live Dashboards & Scorecards",
@@ -122,6 +143,27 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     "overview.open_dictionary": "Ouvrir Data Dictionary",
     "overview.open_assistant": "Besoin d'aide ? Ouvrir le guide",
     "overview.tables_granted": "jeux de données vérifiés",
+    "shelf.empty": "Épinglez vos tableaux de bord Power BI et vos définitions de jeux de données pour les retrouver ici.",
+    "shelf.open": "Ouvrir",
+    "shelf.remove": "Retirer {item} de l’étagère",
+    "shelf.pin": "Épingler {item}",
+    "shelf.unpin": "Désépingler {item}",
+    "shelf.definitions_title": "Définitions métier · {department}",
+    "shelf.definitions_help": "Sélectionnez un jeu de données pour consulter sa définition et le guide de ses colonnes.",
+    "shelf.asset.workspace": "Espace de travail",
+    "shelf.asset.dashboard": "Tableau de bord",
+    "shelf.asset.table": "Jeu de données",
+    "shelf.toast_pinned": "Épinglé à votre étagère de référence.",
+    "shelf.toast_removed": "Retiré de votre étagère.",
+    "shelf.toast_error": "Impossible de mettre à jour votre étagère.",
+    "shelf.department.finance": "Finance",
+    "shelf.department.research": "Recherche",
+    "shelf.department.hr": "Ressources humaines",
+    "shelf.department.it": "Technologies de l’information",
+    "shelf.department.sales": "Ventes",
+    "shelf.department.executive": "Direction",
+    "shelf.department.data_stewardship": "Gouvernance des données",
+    "shelf.department.general": "Général",
     "pillar.section_eyebrow": "§ Comment fonctionne Data Portal",
     "pillar.section_title": "Tout pour travailler avec vos données en toute confiance",
     "pillar.1.title": "Tableaux de bord en direct",
@@ -263,8 +305,16 @@ export function formatTableTitle(fullName: string): string {
  *
  * @param locale - Active UI locale (`"en"` or `"fr"`).
  * @param key - Dot-delimited translation key (e.g., `"nav.overview"`).
+ * @param values - Optional substitutions for named placeholders.
  * @returns Localized message string.
  */
-export function t(locale: Locale, key: string): string {
-  return MESSAGES[locale]?.[key] || MESSAGES.en[key] || key;
+export function t(locale: Locale, key: string, values?: Record<string, string>): string {
+  const message = MESSAGES[locale]?.[key] || MESSAGES.en[key] || key;
+  return values ? message.replace(/\{(\w+)\}/g, (placeholder, name) => values[name] ?? placeholder) : message;
+}
+
+/** Localize the built-in department labels used on the Reference Shelf. */
+export function formatShelfDepartment(locale: Locale, department: string): string {
+  const slug = department.toLowerCase().replace(/ +/g, "_");
+  return MESSAGES[locale][`shelf.department.${slug}`] || department;
 }

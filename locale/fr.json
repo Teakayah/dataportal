@@ -34,6 +34,33 @@
     "open_assistant": "Besoin d'aide ? Ouvrir le guide",
     "tables_granted": "jeux de données vérifiés"
   },
+  "shelf": {
+    "empty": "Épinglez vos tableaux de bord Power BI et vos définitions de jeux de données pour les retrouver ici.",
+    "open": "Ouvrir",
+    "remove": "Retirer {item} de l’étagère",
+    "pin": "Épingler {item}",
+    "unpin": "Désépingler {item}",
+    "definitions_title": "Définitions métier · {department}",
+    "definitions_help": "Sélectionnez un jeu de données pour consulter sa définition et le guide de ses colonnes.",
+    "asset": {
+      "workspace": "Espace de travail",
+      "dashboard": "Tableau de bord",
+      "table": "Jeu de données"
+    },
+    "toast_pinned": "Épinglé à votre étagère de référence.",
+    "toast_removed": "Retiré de votre étagère.",
+    "toast_error": "Impossible de mettre à jour votre étagère.",
+    "department": {
+      "finance": "Finance",
+      "research": "Recherche",
+      "hr": "Ressources humaines",
+      "it": "Technologies de l’information",
+      "sales": "Ventes",
+      "executive": "Direction",
+      "data_stewardship": "Gouvernance des données",
+      "general": "Général"
+    }
+  },
   "pillar": {
     "section_eyebrow": "§ Comment fonctionne Data Portal",
     "section_title": "Tout pour travailler avec vos données en toute confiance",

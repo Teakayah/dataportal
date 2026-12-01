@@ -10,9 +10,9 @@ from urllib.parse import urlparse
 import pytest
 from axe_playwright_python.sync_playwright import Axe
 from fastapi.testclient import TestClient
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
-from src.db import reset_connections
+from src.db import delete_preference, reset_connections, upsert_preference
 from src.main import app
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -258,6 +258,39 @@ def test_signin_landmarks_skip_link_headings_locale_and_axe(portal_browser):
 
     page.get_by_role("button", name="Toggle language").click()
     assert page.evaluate("() => document.documentElement.lang") == "en"
+
+
+def test_reference_shelf_switches_language_with_the_portal(portal_browser):
+    page, _ = portal_browser
+    admin = "mock-oid-admin"
+    table = "research_org.finance.grant_awards"
+    upsert_preference(admin, "table", table, "recent")
+
+    page.goto("http://portal.test/")
+    page.get_by_role("button", name="Sign in with Single Sign-On").click()
+    english = page.get_by_role("complementary", name="Reference shelf and quick links")
+    expect(english.get_by_role("heading", name="My reference shelf")).to_be_visible()
+    expect(english.get_by_role("button", name="Open", exact=True).first).to_be_visible()
+
+    page.get_by_role("button", name="Toggle language").click()
+    french = page.get_by_role("complementary", name="Étagère de référence et accès rapides")
+    expect(french.get_by_role("heading", name="Mon étagère de référence")).to_be_visible()
+    expect(french.get_by_role("heading", name="Définitions métier · Gouvernance des données")).to_be_visible()
+    expect(french.get_by_role("button", name="Ouvrir", exact=True).first).to_be_visible()
+    expect(french.get_by_text("Jeu de données", exact=True)).to_be_visible()
+    remove = french.get_by_role("button", name="Retirer Grant Awards de l’étagère")
+    expect(remove).to_be_visible()
+
+    # The next shelf update reloads its content with the pinned table removed.
+    delete_preference(admin, "dashboard", "db-company-okr", "pin")
+    delete_preference(admin, "dashboard", "db-budget-variance", "pin")
+    remove.click()
+    expect(french.get_by_text("Épinglez vos tableaux de bord", exact=False)).to_be_visible()
+    expect(page.get_by_text("Retiré de votre étagère.", exact=True)).to_be_visible()
+    expect(french.get_by_role("button", name=re.compile(r"^Épingler ")).first).to_be_visible()
+
+    page.get_by_role("button", name="Toggle language").click()
+    expect(english.get_by_text("Pin any Power BI dashboard", exact=False)).to_be_visible()
 
 
 def test_authenticated_tabs_landmarks_headings_live_regions_and_axe(portal_browser):

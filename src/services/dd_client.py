@@ -10,8 +10,9 @@ from urllib.parse import quote
 import duckdb
 import httpx
 
-from src.config import dictionary_api_required, get_dd_api_url, get_dd_app_url, get_duckdb_catalog_path
+from src.config import dictionary_api_required, get_dd_api_url, get_duckdb_catalog_path
 from src.db import _DB_LOCK, _group_placeholders, get_connection
+from src.services.demo_handoff import dictionary_table_link
 
 logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -238,12 +239,11 @@ async def get_table_detail(
     Returns ``None`` if ``full_name`` is malformed, does not exist, or is not authorized
     for ``effective_groups``.
     """
-    dd_app = get_dd_app_url()
     dd_api = get_dd_api_url()
     parts = full_name.split(".")
     if len(parts) != 3 or not all(is_valid_table_segment(p) for p in parts):
         return None
-    dd_link = f"{dd_app}/?table={quote(full_name, safe='')}"
+    dd_link = dictionary_table_link(full_name, is_simulating=is_simulating)
 
     if dd_api and bearer_token and not is_simulating:
         try:

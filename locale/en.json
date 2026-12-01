@@ -34,6 +34,33 @@
     "open_assistant": "Not sure where to look? Ask the Guided Helper",
     "tables_granted": "verified datasets"
   },
+  "shelf": {
+    "empty": "Pin any Power BI dashboard or dataset definition to keep it on your desk.",
+    "open": "Open",
+    "remove": "Remove {item} from shelf",
+    "pin": "Pin {item}",
+    "unpin": "Unpin {item}",
+    "definitions_title": "Business definitions for {department}",
+    "definitions_help": "Click any dataset to read its plain-language definition and column guide.",
+    "asset": {
+      "workspace": "Workspace",
+      "dashboard": "Dashboard",
+      "table": "Dataset"
+    },
+    "toast_pinned": "Pinned to your reference shelf.",
+    "toast_removed": "Removed from shelf.",
+    "toast_error": "Could not update shelf.",
+    "department": {
+      "finance": "Finance",
+      "research": "Research",
+      "hr": "HR",
+      "it": "IT",
+      "sales": "Sales",
+      "executive": "Executive",
+      "data_stewardship": "Data Stewardship",
+      "general": "General"
+    }
+  },
   "pillar": {
     "section_eyebrow": "§ How Data Portal works",
     "section_title": "Everything you need to work with data confidently",

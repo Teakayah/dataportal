@@ -27,6 +27,7 @@ from src.config import (
     get_api_audience,
     get_client_id,
     get_client_secret,
+    get_dd_app_url,
     get_environment,
     get_redirect_uri,
     get_state_signing_key,
@@ -34,12 +35,24 @@ from src.config import (
     is_mock_auth_enabled,
 )
 from src.models import MockLoginRequest, MockPersona, UserProfile
+from src.services import demo_handoff
+from src.services.dd_client import is_valid_table_segment
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 _OIDC_STATE_COOKIE = "dd_oidc_state"
 _OIDC_STATE_TTL = 300
+_HANDOFF_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+
+
+class DemoHandoffCode(BaseModel):
+    code: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class DemoSession(BaseModel):
+    session: str = Field(pattern=r"^demo-session-[A-Za-z0-9_-]{43}$")
 
 
 def _b64url(data: bytes) -> str:
@@ -108,11 +121,16 @@ def _clear_session_cookies(response: Response) -> None:
 @router.get("/config")
 async def auth_config(
     request: Request,
+    response: Response,
     authorization: Optional[str] = Header(default=None),
 ) -> dict:
     """Return runtime authentication configuration and current session authentication status."""
     oidc_enabled = bool(get_tenant_id() and get_client_id() and get_client_secret())
     user = await try_get_optional_user(request, authorization=authorization)
+    old_session = request.cookies.get("dd_portal_session", "")
+    if user and old_session.startswith("mock-") and user.raw_token == old_session and demo_handoff.get_handoff_secret():
+        session = demo_handoff.create_session(old_session.removeprefix("mock-").strip().lower())
+        _issue_session_cookies(response, session, demo_handoff.SESSION_TTL)
     return {
         "environment": get_environment(),
         "mock_auth_enabled": is_mock_auth_enabled(),
@@ -305,7 +323,7 @@ async def get_personas():
 
 
 @router.post("/mock-login")
-async def mock_login(payload: MockLoginRequest, response: Response):
+async def mock_login(payload: MockLoginRequest, request: Request, response: Response):
     """Authenticate as a development mock persona and set the ``dd_portal_session`` cookie.
 
     Security invariant: strictly rejected with 403 whenever ``is_mock_auth_enabled()``
@@ -327,7 +345,11 @@ async def mock_login(payload: MockLoginRequest, response: Response):
         )
     token = f"mock-{persona_id}"
     user = await validate_token(token)
-    _issue_session_cookies(response, token)
+    if demo_handoff.get_handoff_secret():
+        demo_handoff.revoke_session(request.cookies.get("dd_portal_session", ""))
+        _issue_session_cookies(response, demo_handoff.create_session(persona_id), demo_handoff.SESSION_TTL)
+    else:
+        _issue_session_cookies(response, token)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -336,9 +358,73 @@ async def mock_login(payload: MockLoginRequest, response: Response):
 
 
 @router.post("/logout")
-async def logout(response: Response):
+async def logout(request: Request, response: Response):
     """Clear the ``dd_portal_session`` and ``dd_csrf_token`` cookies to end the session."""
+    if is_mock_auth_enabled():
+        demo_handoff.revoke_session(request.cookies.get("dd_portal_session", ""))
     _clear_session_cookies(response)
+    return {"status": "signed_out"}
+
+
+@router.get("/demo-handoff")
+async def start_demo_handoff(request: Request, table: str = ""):
+    """Redirect a signed-in demo user to Dictionary with a one-time code."""
+    if not demo_handoff.get_handoff_secret():
+        raise HTTPException(status_code=404)
+    user = await try_get_optional_user(request)
+    token = user.raw_token if user else None
+    if not token or not token.startswith("mock-"):
+        raise HTTPException(status_code=401, detail="Demo sign-in required")
+    persona = token.removeprefix("mock-")
+    if persona not in get_mock_personas():
+        raise HTTPException(status_code=401, detail="Demo sign-in required")
+    parts = table.split(".")
+    if table and (len(table) > 255 or len(parts) != 3 or not all(map(is_valid_table_segment, parts))):
+        raise HTTPException(status_code=400, detail="Invalid table identifier")
+    session = request.cookies.get("dd_portal_session", "")
+    code = demo_handoff.issue(persona, table, session if session.startswith(demo_handoff.SESSION_PREFIX) else "")
+    query = urlencode({"demo_handoff": code})
+    return RedirectResponse(f"{get_dd_app_url()}/?{query}", status_code=303, headers=_HANDOFF_HEADERS)
+
+
+@router.post("/demo-handoff/redeem")
+async def redeem_demo_handoff(
+    payload: DemoHandoffCode,
+    response: Response,
+    x_demo_handoff_key: str = Header(default=""),
+):
+    """Redeem a code over the internal Dictionary-to-Portal connection."""
+    if not demo_handoff.get_handoff_secret():
+        raise HTTPException(status_code=404)
+    record = demo_handoff.redeem(payload.code, x_demo_handoff_key)
+    if record is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired demo sign-in code")
+    persona, table, session = record
+    response.headers.update(_HANDOFF_HEADERS)
+    return {"persona": persona, "table": table, "session": session}
+
+
+@router.post("/demo-session")
+async def validate_demo_session(payload: DemoSession, response: Response, x_demo_handoff_key: str = Header(default="")):
+    if not demo_handoff.get_handoff_secret():
+        raise HTTPException(status_code=404)
+    if not demo_handoff.trusted_client(x_demo_handoff_key):
+        raise HTTPException(status_code=401)
+    persona = demo_handoff.session_persona(payload.session)
+    if not persona:
+        raise HTTPException(status_code=401, detail="Expired demo session")
+    response.headers.update(_HANDOFF_HEADERS)
+    return {"persona": persona}
+
+
+@router.post("/demo-session/logout")
+async def logout_demo_session(payload: DemoSession, response: Response, x_demo_handoff_key: str = Header(default="")):
+    if not demo_handoff.get_handoff_secret():
+        raise HTTPException(status_code=404)
+    if not demo_handoff.trusted_client(x_demo_handoff_key):
+        raise HTTPException(status_code=401)
+    demo_handoff.revoke_session(payload.session)
+    response.headers.update(_HANDOFF_HEADERS)
     return {"status": "signed_out"}
 
 
