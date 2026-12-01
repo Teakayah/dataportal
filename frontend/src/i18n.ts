@@ -5,6 +5,7 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     "app.title": "Data Portal",
     "app.badge": "Home",
     "app.companion": "Data Dictionary",
+    "app.dictionary_unavailable": "The Data Dictionary catalog is unavailable for this view.",
     "app.tagline": "Your single front door to business reports and trusted data.",
     "nav.overview": "Home",
     "nav.workspaces": "Dashboards",
@@ -45,7 +46,7 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
       "Looking for a specific KPI or need access to another team's workspace? Ask our guided helper in plain language or request access directly from the steward.",
     "pillar.3.cta": "Ask the Guided Helper",
     "search.placeholder":
-      "Search dashboards, workspaces, datasets, or metrics (e.g. Customer LTV)...",
+      "Search dashboards, workspaces, datasets, or metrics (e.g. Grant Awards)...",
     "search.submit": "Search",
     "search.all": "All resources",
     "search.pbi_only": "Dashboards",
@@ -95,6 +96,7 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     "app.title": "Data Portal",
     "app.badge": "Accueil",
     "app.companion": "Data Dictionary",
+    "app.dictionary_unavailable": "Le catalogue du dictionnaire de données est indisponible pour cette vue.",
     "app.tagline": "Votre porte d'entrée unique vers vos rapports et données de confiance.",
     "nav.overview": "Accueil",
     "nav.workspaces": "Tableaux de bord",
@@ -135,7 +137,7 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
       "Vous cherchez un indicateur précis ou souhaitez accéder à un autre espace ? Posez votre question en langage courant ou demandez l'accès.",
     "pillar.3.cta": "Utiliser le guide",
     "search.placeholder":
-      "Rechercher un tableau de bord, un espace ou un indicateur (ex. Customer LTV)...",
+      "Rechercher un tableau de bord, un espace ou un indicateur (ex. Grant Awards)...",
     "search.submit": "Rechercher",
     "search.all": "Toutes les ressources",
     "search.pbi_only": "Tableaux de bord",
@@ -188,12 +190,11 @@ const GROUP_LABELS: Record<string, string> = {
   SELECT_ALL_USERS: "All Employees",
   all_employees: "All Employees",
   finance_group: "Finance",
-  sales_group: "Commercial & Sales",
   hr_group: "People & Culture",
-  research_group: "R&D",
+  research_group: "Research",
   it_group: "Technology",
-  executive_group: "Executive Leadership",
   admin_group: "Data Stewardship",
+  mock_admin_group: "Demo Admin",
 };
 
 /**
@@ -233,7 +234,7 @@ export function formatGroupList(groups: string[]): string {
 }
 
 /**
- * Converts a three-part Unity Catalog table name (e.g., `"main.finance.fct_budget_variance"`)
+ * Converts a three-part Unity Catalog table name (e.g., `"research_org.finance.grant_awards"`)
  * into a readable business title with recognized acronyms uppercased.
  *
  * @param fullName - Fully qualified Unity Catalog table identifier (`catalog.schema.table`).

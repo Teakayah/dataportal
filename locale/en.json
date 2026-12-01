@@ -3,6 +3,7 @@
     "title": "Data Portal",
     "badge": "Home",
     "companion": "Data Dictionary",
+    "dictionary_unavailable": "The Data Dictionary catalog is unavailable for this view.",
     "tagline": "Your single front door to business reports and trusted data."
   },
   "nav": {
@@ -53,7 +54,7 @@
     }
   },
   "search": {
-    "placeholder": "Search dashboards, workspaces, datasets, or metrics (e.g. Customer LTV)...",
+    "placeholder": "Search dashboards, workspaces, datasets, or metrics (e.g. Grant Awards)...",
     "submit": "Search",
     "all": "All resources",
     "pbi_only": "Dashboards",

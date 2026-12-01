@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from src.config import (
     get_api_audience,
     get_client_id,
     get_client_secret,
+    get_dd_demo_personas_path,
     get_editor_groups,
     get_tenant_id,
     is_mock_auth_enabled,
@@ -38,75 +40,59 @@ _graph_groups_cache: dict[str, tuple[float, list[str]]] = {}
 MOCK_PERSONAS: dict[str, dict] = {
     "finance": {
         "id": "finance",
-        "label": "Finance Analyst",
-        "name": "Chloé Ouellet",
-        "email": "chloe.ouellet@acme.com",
+        "label": "Finance",
+        "name": "Finance Analyst",
+        "email": "finance.user@research-org.ca",
         "department": "Finance",
-        "groups": ["finance_group", "all_employees"],
-        "description": "Finance & Treasury workspaces, Executive KPIs, and verified financial datasets.",
-    },
-    "sales": {
-        "id": "sales",
-        "label": "Commercial Ops",
-        "name": "Lucas Moreau",
-        "email": "lucas.moreau@acme.com",
-        "department": "Sales",
-        "groups": ["sales_group", "all_employees"],
-        "description": "Commercial & Revenue dashboards, customer retention, and order analytics.",
-    },
-    "hr": {
-        "id": "hr",
-        "label": "People Partner",
-        "name": "Sophie Tremblay",
-        "email": "sophie.tremblay@acme.com",
-        "department": "HR",
-        "groups": ["hr_group", "all_employees"],
-        "description": "Confidential People & Culture dashboards, headcount, and compensation insights.",
+        "groups": ["finance_group", "all_employees", "SELECT_ALL_USERS"],
+        "description": "Grant awards, budget periods, encumbrances, and fund balance analytics.",
     },
     "research": {
         "id": "research",
-        "label": "R&D Scientist",
-        "name": "Marc-Antoine Gagnon",
-        "email": "ma.gagnon@acme.com",
+        "label": "Research",
+        "name": "Research Scientist",
+        "email": "research.user@research-org.ca",
         "department": "Research",
-        "groups": ["research_group", "all_employees"],
-        "description": "R&D product experimentation scorecards and feature adoption analytics.",
+        "groups": ["research_group", "all_employees", "SELECT_ALL_USERS"],
+        "description": "Research portfolio, grant applications, experiment runs, and publication outputs.",
+    },
+    "hr": {
+        "id": "hr",
+        "label": "HR",
+        "name": "People Partner",
+        "email": "hr.user@research-org.ca",
+        "department": "HR",
+        "groups": ["hr_group", "all_employees", "SELECT_ALL_USERS"],
+        "description": "Confidential People & Culture dashboards, headcount, and compensation insights.",
     },
     "it": {
         "id": "it",
-        "label": "Technology Operations",
-        "name": "Karim Benali",
-        "email": "karim.benali@acme.com",
+        "label": "IT",
+        "name": "Technology Operations",
+        "email": "it.user@research-org.ca",
         "department": "IT",
-        "groups": ["it_group", "all_employees"],
-        "description": "Technology operations, reliability dashboards, and cloud cost reporting.",
-    },
-    "executive": {
-        "id": "executive",
-        "label": "Executive Leadership",
-        "name": "Nadia Lavoie",
-        "email": "nadia.lavoie@acme.com",
-        "department": "Executive",
-        "groups": ["executive_group", "finance_group", "sales_group", "all_employees"],
-        "description": "Executive, Finance, and Commercial cross-domain view across company KPIs.",
+        "groups": ["it_group", "all_employees", "SELECT_ALL_USERS"],
+        "description": "Technology operations, cloud FinOps, ETL pipelines, and catalog sync logs.",
     },
     "admin": {
         "id": "admin",
-        "label": "Portal Administrator",
-        "name": "Portal Admin",
-        "email": "admin@acme.com",
+        "label": "Admin",
+        "name": "Demo Administrator",
+        "email": "admin@research-org.ca",
         "department": "Data Stewardship",
         "groups": [
-            "admin_group",
-            "it_group",
             "finance_group",
-            "sales_group",
-            "hr_group",
             "research_group",
-            "executive_group",
+            "hr_group",
+            "it_group",
+            "SELECT_ALL_USERS",
+            "finance_dept_id",
+            "all_employees_id",
             "all_employees",
+            "mock_admin_group",
+            "admin_group",
         ],
-        "description": "Full access across company dashboards, business definitions, and stewardship tools.",
+        "description": "Full access across research-org dashboards, business definitions, and stewardship tools.",
     },
 }
 
@@ -175,8 +161,24 @@ def list_mock_personas() -> list[MockPersona]:
             is_admin=not admin_groups.isdisjoint(p["groups"]),
             description=p["description"],
         )
-        for p in MOCK_PERSONAS.values()
+        for p in get_mock_personas().values()
     ]
+
+
+def get_mock_personas() -> dict[str, dict]:
+    path = get_dd_demo_personas_path()
+    if not path:
+        return MOCK_PERSONAS
+    with open(path, encoding="utf-8") as file:
+        personas = json.load(file)
+    return {
+        key: {
+            "id": key,
+            **persona,
+            "description": persona.get("description") or MOCK_PERSONAS.get(key, {}).get("description", ""),
+        }
+        for key, persona in personas.items()
+    }
 
 
 async def _get_jwks(tenant_id: str, force_refresh: bool = False) -> dict:
@@ -282,11 +284,9 @@ def _infer_department(groups: list[str]) -> str:
     """Infer a display department label from security group memberships when no claim is present."""
     mapping = [
         ("finance_group", "Finance"),
-        ("sales_group", "Sales"),
-        ("hr_group", "HR"),
         ("research_group", "Research"),
+        ("hr_group", "HR"),
         ("it_group", "IT"),
-        ("executive_group", "Executive"),
         ("admin_group", "Data Stewardship"),
     ]
     gset = set(groups)
@@ -322,7 +322,7 @@ async def validate_token(
     # (ENVIRONMENT=development AND ENABLE_MOCK_AUTH=true).
     if is_mock_auth_enabled() and token.startswith("mock-"):
         persona_key = token[5:].strip().lower()
-        persona = MOCK_PERSONAS.get(persona_key)
+        persona = get_mock_personas().get(persona_key)
         if not persona:
             # Allow custom dynamic mock-group syntax for unit tests? No, reject unknown personas cleanly
             raise ValueError(f"Unknown mock persona: {persona_key}")

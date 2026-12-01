@@ -16,7 +16,7 @@ def test_non_admin_blocked_from_admin_endpoints(client):
                 "name": "Blocked Workspace",
                 "description": "Blocked non-admin write.",
                 "domain": "Finance",
-                "steward_email": "finance@acme.com",
+                "steward_email": "finance.steward@research-org.ca",
                 "workspace_url": "https://app.powerbi.com/groups/blocked",
             },
         ),
@@ -27,7 +27,7 @@ def test_non_admin_blocked_from_admin_endpoints(client):
                 "name": "Blocked Workspace",
                 "description": "Blocked non-admin write.",
                 "domain": "Finance",
-                "steward_email": "finance@acme.com",
+                "steward_email": "finance.steward@research-org.ca",
                 "workspace_url": "https://app.powerbi.com/groups/blocked",
             },
         ),
@@ -41,7 +41,7 @@ def test_non_admin_blocked_from_admin_endpoints(client):
                 "description": "Blocked non-admin write.",
                 "embed_or_deep_url": "https://app.powerbi.com/groups/blocked/reports/r1",
                 "domain": "Finance",
-                "steward_email": "finance@acme.com",
+                "steward_email": "finance.steward@research-org.ca",
             },
         ),
         (
@@ -53,7 +53,7 @@ def test_non_admin_blocked_from_admin_endpoints(client):
                 "description": "Blocked non-admin write.",
                 "embed_or_deep_url": "https://app.powerbi.com/groups/blocked/reports/r1",
                 "domain": "Finance",
-                "steward_email": "finance@acme.com",
+                "steward_email": "finance.steward@research-org.ca",
             },
         ),
         ("DELETE", "/api/v1/admin/dashboards/db-company-okr", None),
@@ -92,7 +92,7 @@ def test_admin_catalog_crud_and_access_approval(client):
             "name": "ESG Sustainability Hub",
             "description": "Scope 1-3 emissions and energy metrics.",
             "domain": "Enterprise",
-            "steward_email": "esg.steward@acme.com",
+            "steward_email": "esg.steward@research-org.ca",
             "workspace_url": "https://app.powerbi.com/groups/esg-01",
             "is_discoverable": True,
             "groups": ["research_group"],
@@ -109,11 +109,11 @@ def test_admin_catalog_crud_and_access_approval(client):
             "name": "Carbon Footprint 2026",
             "description": "Carbon footprint and emissions intensity tracker.",
             "domain": "Enterprise",
-            "steward_email": "esg.steward@acme.com",
+            "steward_email": "esg.steward@research-org.ca",
             "embed_or_deep_url": "https://app.powerbi.com/groups/esg-01/reports/c1",
             "is_featured": True,
             "is_discoverable": True,
-            "linked_tables": ["main.enterprise.kpi_daily_summary"],
+            "linked_tables": ["research_org.research.research_areas"],
             "tags": ["ESG", "Carbon"],
             "groups": ["research_group"],
         },
@@ -159,7 +159,7 @@ def test_pbi_sync_and_databricks_utilization_sync(client):
 
     pbi = client.post("/api/v1/admin/pbi-sync", headers=admin_headers)
     assert pbi.status_code == 200
-    assert pbi.json()["workspaces_checked"] >= 6
+    assert pbi.json()["workspaces_checked"] >= 5
 
     sync = client.post("/api/v1/admin/sync-utilization", headers=admin_headers)
     assert sync.status_code == 200
@@ -192,7 +192,7 @@ def test_admin_update_delete_announcements_and_error_paths(client):
             "name": "Ops Reliability Hub",
             "description": "Initial ops workspace description.",
             "domain": "IT",
-            "steward_email": "ops@acme.com",
+            "steward_email": "ops@research-org.ca",
             "workspace_url": "https://app.powerbi.com/groups/ops-01",
             "groups": ["it_group"],
         },
@@ -207,7 +207,7 @@ def test_admin_update_delete_announcements_and_error_paths(client):
             "name": "Ops Reliability Hub v2",
             "description": "Updated ops workspace description.",
             "domain": "Operations",
-            "steward_email": "ops-lead@acme.com",
+            "steward_email": "ops-lead@research-org.ca",
             "workspace_url": "https://app.powerbi.com/groups/ops-02",
             "groups": ["it_group", "admin_group"],
         },
@@ -224,9 +224,9 @@ def test_admin_update_delete_announcements_and_error_paths(client):
             "name": "SLO Burn Rate",
             "description": "Latency and error budget tracking.",
             "domain": "Operations",
-            "steward_email": "ops-lead@acme.com",
+            "steward_email": "ops-lead@research-org.ca",
             "embed_or_deep_url": "https://app.powerbi.com/groups/ops-02/reports/slo-1",
-            "linked_tables": ["main.it.cluster_cost_attribution"],
+            "linked_tables": ["research_org.it.cloud_resources"],
             "groups": ["it_group"],
         },
     )
@@ -241,9 +241,9 @@ def test_admin_update_delete_announcements_and_error_paths(client):
             "name": "SLO Burn Rate v2",
             "description": "Updated error budget dashboard.",
             "domain": "Operations",
-            "steward_email": "ops-lead@acme.com",
+            "steward_email": "ops-lead@research-org.ca",
             "embed_or_deep_url": "https://app.powerbi.com/groups/ops-02/reports/slo-2",
-            "linked_tables": ["main.it.cluster_cost_attribution"],
+            "linked_tables": ["research_org.it.cloud_resources"],
             "groups": ["it_group", "admin_group"],
         },
     )
@@ -259,7 +259,7 @@ def test_admin_update_delete_announcements_and_error_paths(client):
             "name": "Orphan Report",
             "description": "Should fail.",
             "domain": "Operations",
-            "steward_email": "ops@acme.com",
+            "steward_email": "ops@research-org.ca",
             "embed_or_deep_url": "https://app.powerbi.com/groups/x/reports/y",
         },
     )
@@ -273,7 +273,7 @@ def test_admin_update_delete_announcements_and_error_paths(client):
             "name": "Orphan Update",
             "description": "Should fail.",
             "domain": "Operations",
-            "steward_email": "ops@acme.com",
+            "steward_email": "ops@research-org.ca",
             "embed_or_deep_url": "https://app.powerbi.com/groups/x/reports/y",
         },
     )

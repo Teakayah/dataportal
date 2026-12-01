@@ -418,6 +418,11 @@ export function App() {
       ) : null}
 
       <main id="main-content" tabIndex={-1} className="portal-main">
+        {bootstrap.dictionary_catalog_available === false ? (
+          <div className="notice-strip" role="status">
+            {t(locale, "app.dictionary_unavailable")}
+          </div>
+        ) : null}
         <div role="status" aria-live="polite" aria-atomic="true">
           {toast ? (
             <div className="notice-strip" style={{ marginBottom: 24 }}>
@@ -475,10 +480,10 @@ export function App() {
               >
                 <span className="meta">Popular topics:</span>
                 {[
-                  { label: "Customer LTV", q: "ltv" },
-                  { label: "Budget & Margin", q: "budget" },
+                  { label: "Grants", q: "grant" },
+                  { label: "Encumbrances", q: "encumbrance" },
                   { label: "Company OKRs", q: "okr" },
-                  { label: "Headcount", q: "headcount" },
+                  { label: "Employees", q: "employees" },
                 ].map((topic) => (
                   <button
                     key={topic.q}
@@ -1071,11 +1076,13 @@ export function App() {
         ) : tableDetail ? (
           <div style={{ marginTop: 16 }}>
             <p className="p-small" style={{ margin: "0 0 12px" }}>
-              {tableDetail.description || "Metadata served from Data Dictionary."}
+              {tableDetail.description || "No business description documented yet."}
             </p>
             <div style={{ fontSize: 12, color: "var(--ink-60)", marginBottom: 16 }}>
               Domain: {tableDetail.domain || "—"} · Steward: {tableDetail.steward_email || "—"} · Data Quality:{" "}
-              {tableDetail.dq_score || "PASS"}
+              {tableDetail.dq_score && tableDetail.dq_status
+                ? `${tableDetail.dq_score} (${tableDetail.dq_status})`
+                : tableDetail.dq_score || tableDetail.dq_status || "—"}
             </div>
             <table className="editorial-table">
               <caption className="sr-only">Columns and business definitions for {formatTableTitle(tableDetail.full_name)}</caption>

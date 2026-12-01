@@ -14,17 +14,32 @@ from src.services.dd_client import list_authorized_tables
 logger = logging.getLogger(__name__)
 
 _SYNONYMS: dict[str, list[str]] = {
-    "revenue": ["ltv", "mrr", "orders", "sales", "margin", "budget"],
-    "margin": ["p&l", "ebitda", "budget", "variance", "finance"],
-    "profit": ["margin", "ebitda", "variance", "finance"],
-    "salary": ["compensation", "bands", "hr", "pay", "headcount"],
-    "employees": ["headcount", "fte", "attrition", "roster", "hr"],
-    "turnover": ["attrition", "headcount", "hr"],
-    "cost": ["dbu", "finops", "cluster", "budget", "spend"],
-    "cloud": ["databricks", "cluster", "dbu", "finops"],
-    "churn": ["retention", "ltv", "cohort", "customer"],
-    "experiment": ["a/b", "telemetry", "variant", "research"],
-    "okr": ["kpi", "scorecard", "executive"],
+    "grant": ["award", "awards", "funding", "sponsor", "application", "encumbrance", "finance"],
+    "grants": ["grant", "award", "awards", "funding", "sponsor", "application", "finance"],
+    "award": ["grant", "grants", "funding", "sponsor", "budget", "finance"],
+    "awards": ["grant", "grants", "funding", "sponsor", "budget", "finance"],
+    "encumbrance": ["encumbrances", "committed", "purchase", "grant", "budget", "finance"],
+    "encumbrances": ["encumbrance", "committed", "purchase", "grant", "budget", "finance"],
+    "budget": ["variance", "encumbrance", "period", "grant", "fund", "finance"],
+    "fund": ["balance", "balances", "treasury", "account", "journal", "finance"],
+    "funds": ["fund", "balance", "balances", "treasury", "account", "finance"],
+    "margin": ["budget", "variance", "fund", "finance"],
+    "payroll": ["salary", "compensation", "fringe", "employee", "employees", "hr"],
+    "salary": ["compensation", "bands", "payroll", "hr", "pay", "headcount"],
+    "compensation": ["salary", "bands", "payroll", "equity", "hr"],
+    "employee": ["employees", "headcount", "fte", "positions", "roster", "hr"],
+    "employees": ["employee", "headcount", "fte", "positions", "roster", "hr"],
+    "headcount": ["employees", "positions", "fte", "hr"],
+    "turnover": ["attrition", "headcount", "employees", "leave", "hr"],
+    "publication": ["publications", "citation", "doi", "preprint", "research"],
+    "publications": ["publication", "citation", "doi", "preprint", "research"],
+    "ethics": ["protocol", "protocols", "consent", "reb", "research"],
+    "experiment": ["experiments", "runs", "telemetry", "variant", "research"],
+    "cost": ["finops", "cloud", "budget", "spend", "encumbrance"],
+    "cloud": ["finops", "aws", "azure", "resources", "it", "etl"],
+    "pipeline": ["pipelines", "etl", "sync", "lineage", "it"],
+    "pipelines": ["pipeline", "etl", "sync", "lineage", "it"],
+    "okr": ["kpi", "scorecard", "enterprise", "organizational"],
 }
 
 
@@ -97,7 +112,7 @@ async def answer_where_to_find(
     top_dashboards = [item[1] for item in scored_dashboards[:4]]
 
     scored_tables = []
-    for t in tables:
+    for t in tables or []:
         haystack = " ".join(
             [
                 t["full_name"],

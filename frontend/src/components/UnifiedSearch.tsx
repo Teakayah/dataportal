@@ -30,10 +30,10 @@ export interface UnifiedSearchProps {
 }
 
 const SAMPLE_TOPICS = [
-  { label: "Customer LTV", query: "ltv" },
-  { label: "Budget & Margin", query: "budget" },
-  { label: "Headcount", query: "headcount" },
-  { label: "Company OKRs", query: "okr" },
+  { label: "Grants", query: "grant" },
+  { label: "Encumbrances", query: "encumbrance" },
+  { label: "Compensation", query: "compensation" },
+  { label: "Cloud & ETL", query: "cloud" },
 ];
 
 /**
@@ -344,7 +344,11 @@ export function UnifiedSearch({
                         <td>{tbl.table_description || "—"}</td>
                         <td>{tbl.domain || tbl.schema_name}</td>
                         <td>
-                          <span className="badge granted">{tbl.dq_score || "PASS"}</span>
+                          <span className="badge granted">
+                            {tbl.dq_score && tbl.dq_status
+                              ? `${tbl.dq_score} (${tbl.dq_status})`
+                              : tbl.dq_score || tbl.dq_status || "—"}
+                          </span>
                         </td>
                         <td>
                           <div style={{ display: "flex", gap: 6 }}>

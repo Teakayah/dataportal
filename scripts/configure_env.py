@@ -144,12 +144,27 @@ def build_env_map(cfg: dict[str, Any]) -> dict[str, str]:
         "CLIENT_SECRET": _clean_str(auth.get("client_secret", "")),
         "API_AUDIENCE": _clean_str(auth.get("api_audience", "")),
         "REDIRECT_URI": _clean_str(auth.get("redirect_uri", "http://localhost:8000/api/v1/auth/callback")),
-        "ADMIN_GROUPS": _csv_str(auth.get("admin_groups", ["admin_group"])),
-        "EDITOR_GROUPS": _csv_str(auth.get("editor_groups", ["editor_group", "finance_group", "admin_group"])),
+        "ADMIN_GROUPS": _csv_str(auth.get("admin_groups", ["admin_group", "mock_admin_group"])),
+        "EDITOR_GROUPS": _csv_str(
+            auth.get(
+                "editor_groups",
+                [
+                    "editor_group",
+                    "finance_group",
+                    "research_group",
+                    "hr_group",
+                    "it_group",
+                    "admin_group",
+                    "mock_admin_group",
+                ],
+            )
+        ),
         "DUCKDB_CATALOG_PATH": _clean_str(storage.get("duckdb_catalog_path", "./data/dict.duckdb")),
         "USER_DATA_PATH": _clean_str(storage.get("user_data_path", "./data/portal_user_data.duckdb")),
         "DD_APP_URL": _clean_str(dd.get("app_url", "http://localhost:8501")),
         "DD_API_URL": _clean_str(dd.get("api_url", "")),
+        "DD_API_REQUIRED": _bool_str(dd.get("api_required", False)),
+        "DD_DEMO_PERSONAS_PATH": _clean_str(dd.get("demo_personas_path", "")),
         "PBI_TENANT_ID": _clean_str(pbi.get("tenant_id", "")),
         "PBI_CLIENT_ID": _clean_str(pbi.get("client_id", "")),
         "PBI_CLIENT_SECRET": _clean_str(pbi.get("client_secret", "")),
@@ -259,6 +274,7 @@ def render_k8s_manifests(
                     ("USER_DATA_PATH", env_map["USER_DATA_PATH"]),
                     ("DD_APP_URL", env_map["DD_APP_URL"]),
                     ("DD_API_URL", env_map["DD_API_URL"]),
+                    ("DD_API_REQUIRED", env_map["DD_API_REQUIRED"]),
                     ("ALLOWED_ORIGINS", allowed_origins),
                 ):
                     _set_env_var(env_list, k, v)

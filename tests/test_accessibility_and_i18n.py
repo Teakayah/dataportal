@@ -318,7 +318,7 @@ def test_modals_aria_escape_and_focus_restoration(portal_browser):
     page.wait_for_selector("text=Find the right report or metric definition.")
 
     # 1. Dataset Definition modal
-    trigger_pill = page.locator("button.table-pill", has_text="Budget Variance").first
+    trigger_pill = page.locator("button.table-pill", has_text="Grant Awards").first
     trigger_pill.focus()
     trigger_pill.click()
 
@@ -326,7 +326,7 @@ def test_modals_aria_escape_and_focus_restoration(portal_browser):
     table_dialog.wait_for()
     assert table_dialog.get_attribute("aria-modal") == "true"
     assert table_dialog.get_attribute("aria-labelledby") == "table-dialog-title"
-    page.wait_for_selector("dialog[open] >> text=actual_amount_usd")
+    page.wait_for_selector("dialog[open] >> text=award_amount_cad")
     assert table_dialog.locator("caption.sr-only").count() == 1
     assert table_dialog.locator("th[scope='col']").count() == 3
 
@@ -365,7 +365,7 @@ def test_cmd_k_shortcut_focuses_search_and_respects_open_modals(portal_browser):
     page.wait_for_selector("text=Find the right report or metric definition.")
 
     # When a modal dialog is open, Ctrl+K must NOT dismiss/hijack navigation
-    page.locator("button.table-pill", has_text="Budget Variance").first.click()
+    page.locator("button.table-pill", has_text="Grant Awards").first.click()
     page.locator("dialog[open]").wait_for()
     page.keyboard.press("Control+k")
     assert page.locator("dialog[open]").count() == 1

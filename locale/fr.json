@@ -3,6 +3,7 @@
     "title": "Data Portal",
     "badge": "Accueil",
     "companion": "Data Dictionary",
+    "dictionary_unavailable": "Le catalogue du dictionnaire de données est indisponible pour cette vue.",
     "tagline": "Votre porte d'entrée unique vers vos rapports et données de confiance."
   },
   "nav": {
@@ -53,7 +54,7 @@
     }
   },
   "search": {
-    "placeholder": "Rechercher un tableau de bord, un espace ou un indicateur (ex. Customer LTV)...",
+    "placeholder": "Rechercher un tableau de bord, un espace ou un indicateur (ex. Grant Awards)...",
     "submit": "Rechercher",
     "all": "Toutes les ressources",
     "pbi_only": "Tableaux de bord",

@@ -36,13 +36,13 @@ const INTENTS = [
   },
 ];
 
-const DOMAINS = ["", "Enterprise", "Finance", "Sales", "HR", "Research", "IT"];
+const DOMAINS = ["", "Enterprise", "Finance", "Research", "HR", "IT"];
 
 const EXAMPLE_PROMPTS = [
-  "Monthly recurring revenue and customer LTV cohorts",
-  "Operating margin actuals vs budget variance",
-  "Workforce headcount and attrition trends",
-  "Cloud compute cost attribution by department",
+  "Grant awards, budget periods, and encumbrances",
+  "Active research projects and grant applications",
+  "Workforce headcount and compensation bands",
+  "Cloud resources and ETL pipeline schedules",
 ];
 
 /**
@@ -176,7 +176,7 @@ export function GuidedAssistant({
               rows={3}
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              placeholder="e.g. Where can I verify quarterly customer retention and lifetime value?"
+              placeholder="e.g. Where can I verify grant awards, encumbrances, and budget periods?"
             />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
               {EXAMPLE_PROMPTS.map((ex) => (

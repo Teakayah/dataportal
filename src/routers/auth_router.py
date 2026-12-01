@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
 from src.auth import (
-    MOCK_PERSONAS,
+    get_mock_personas,
     AuthenticatedUser,
     get_current_user,
     list_mock_personas,
@@ -320,7 +320,7 @@ async def mock_login(payload: MockLoginRequest, response: Response):
             detail="Mock login is disabled when ENABLE_MOCK_AUTH is false or ENVIRONMENT is production.",
         )
     persona_id = payload.persona.strip().lower()
-    if persona_id not in MOCK_PERSONAS:
+    if persona_id not in get_mock_personas():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Unknown persona '{persona_id}'.",

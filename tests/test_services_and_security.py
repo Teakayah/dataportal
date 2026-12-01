@@ -94,7 +94,7 @@ def test_mock_login_cookie_auth_and_logout(client):
 
     me = client.get("/api/v1/auth/me")
     assert me.status_code == 200
-    assert me.json()["email"] == "chloe.ouellet@acme.com"
+    assert me.json()["email"] == "finance.user@research-org.ca"
 
     logout = client.post("/api/v1/auth/logout")
     assert logout.status_code == 200
@@ -104,11 +104,9 @@ def test_mock_login_cookie_auth_and_logout(client):
 def test_infer_department_mapping():
     """Verify department inference order and default ``General`` fallback."""
     assert auth._infer_department(["finance_group", "all_employees"]) == "Finance"
-    assert auth._infer_department(["sales_group"]) == "Sales"
-    assert auth._infer_department(["hr_group"]) == "HR"
     assert auth._infer_department(["research_group"]) == "Research"
+    assert auth._infer_department(["hr_group"]) == "HR"
     assert auth._infer_department(["it_group"]) == "IT"
-    assert auth._infer_department(["executive_group"]) == "Executive"
     assert auth._infer_department(["admin_group"]) == "Data Stewardship"
     assert auth._infer_department(["all_employees"]) == "General"
     assert auth._infer_department([]) == "General"
@@ -155,7 +153,7 @@ def test_entra_jwt_validation_and_graph_overage(monkeypatch):
         "decode",
         lambda *args, **kwargs: {
             "oid": "oid-overage-1",
-            "preferred_username": "alex@acme.com",
+            "preferred_username": "alex@research-org.ca",
             "name": "Alex",
             "groups": [],
             "_claim_names": {"groups": "src1"},
@@ -272,9 +270,9 @@ def test_real_rs256_jwt_validation_and_rejection(monkeypatch):
     now = int(time.time())
     valid_claims = {
         "oid": "oid-real-123",
-        "preferred_username": "maya.patel@acme.com",
+        "preferred_username": "maya.patel@research-org.ca",
         "name": "Maya Patel",
-        "groups": ["sales_group", "all_employees"],
+        "groups": ["research_group", "all_employees"],
         "aud": "api://dataportal-real",
         "iss": "https://login.microsoftonline.com/tenant-real/v2.0",
         "iat": now - 60,
@@ -286,9 +284,9 @@ def test_real_rs256_jwt_validation_and_rejection(monkeypatch):
     valid_token = jwt.encode(valid_claims, priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
     user = asyncio.run(auth.validate_token(valid_token))
     assert user.oid == "oid-real-123"
-    assert user.email == "maya.patel@acme.com"
-    assert user.department == "Sales"
-    assert user.groups == ["sales_group", "all_employees"]
+    assert user.email == "maya.patel@research-org.ca"
+    assert user.department == "Research"
+    assert user.groups == ["research_group", "all_employees"]
 
     # 2. Wrong RSA private key signature is rejected
     bad_sig_token = jwt.encode(valid_claims, other_priv_pem, algorithm="RS256", headers={"kid": "kid-primary"})
@@ -372,39 +370,39 @@ def test_init_schema_skips_demo_seeding_when_demo_data_false(tmp_path: Path, mon
 def test_resolve_access_request_grants_view_or_rejects(client):
     """Approving with ``grant_group`` inserts a ``VIEW`` grant; rejecting does not."""
     req = db.create_access_request(
-        user_oid="mock-oid-sales",
-        user_email="lucas.moreau@acme.com",
-        user_name="Lucas Moreau",
+        user_oid="mock-oid-finance",
+        user_email="finance.user@research-org.ca",
+        user_name="Finance Analyst",
         asset_type="workspace",
         asset_id="ws-rnd-telemetry",
-        justification="Review feature adoption metrics.",
+        justification="Review research project grant metrics.",
     )
-    assert db.resolve_access_request("req-does-not-exist", "approved", "admin@acme.com", "sales_group") is None
+    assert db.resolve_access_request("req-does-not-exist", "approved", "admin@research-org.ca", "finance_group") is None
 
-    approved = db.resolve_access_request(req["request_id"], "approved", "admin@acme.com", "sales_group")
+    approved = db.resolve_access_request(req["request_id"], "approved", "admin@research-org.ca", "finance_group")
     assert approved is not None
     assert approved["status"] == "approved"
 
     conn = db.get_connection()
     perm = conn.execute(
-        "SELECT privilege FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-rnd-telemetry' AND principal='sales_group'"
+        "SELECT privilege FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-rnd-telemetry' AND principal='finance_group'"
     ).fetchone()
     assert perm == ("VIEW",)
 
     # Rejecting a second request leaves permissions untouched
     req2 = db.create_access_request(
-        user_oid="mock-oid-sales",
-        user_email="lucas.moreau@acme.com",
-        user_name="Lucas Moreau",
+        user_oid="mock-oid-finance",
+        user_email="finance.user@research-org.ca",
+        user_name="Finance Analyst",
         asset_type="workspace",
         asset_id="ws-people-culture",
         justification="Checking HR salaries.",
     )
-    rejected = db.resolve_access_request(req2["request_id"], "rejected", "admin@acme.com", "sales_group")
+    rejected = db.resolve_access_request(req2["request_id"], "rejected", "admin@research-org.ca", "finance_group")
     assert rejected is not None
     assert rejected["status"] == "rejected"
     hr_perm = conn.execute(
-        "SELECT 1 FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-people-culture' AND principal='sales_group'"
+        "SELECT 1 FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-people-culture' AND principal='finance_group'"
     ).fetchone()
     assert hr_perm is None
 
@@ -416,10 +414,10 @@ def test_upsert_dashboard_parent_acl_inheritance_and_delete_workspace_cascade(cl
             "name": "Legal & Compliance",
             "description": "Regulatory reporting workspace.",
             "domain": "Legal",
-            "steward_email": "legal@acme.com",
+            "steward_email": "legal@research-org.ca",
             "workspace_url": "https://app.powerbi.com/groups/legal-01",
             "is_discoverable": False,
-            "groups": ["executive_group", "finance_group"],
+            "groups": ["it_group", "finance_group"],
         }
     )
     ws_id = ws["workspace_id"]
@@ -433,7 +431,7 @@ def test_upsert_dashboard_parent_acl_inheritance_and_delete_workspace_cascade(cl
                 "description": "Invalid",
                 "embed_or_deep_url": "https://app.powerbi.com/groups/x",
                 "domain": "Legal",
-                "steward_email": "legal@acme.com",
+                "steward_email": "legal@research-org.ca",
             }
         )
 
@@ -445,12 +443,12 @@ def test_upsert_dashboard_parent_acl_inheritance_and_delete_workspace_cascade(cl
             "description": "Quarterly compliance readiness.",
             "embed_or_deep_url": "https://app.powerbi.com/groups/legal-01/reports/r1",
             "domain": "Legal",
-            "steward_email": "legal@acme.com",
+            "steward_email": "legal@research-org.ca",
             "groups": [],
         }
     )
     db_id = dash["dashboard_id"]
-    assert set(dash["required_groups"]) == {"executive_group", "finance_group"}
+    assert set(dash["required_groups"]) == {"it_group", "finance_group"}
 
     # Cascade delete removes workspace, child dashboard, and all ACLs
     assert db.delete_workspace(ws_id) is True
@@ -483,19 +481,19 @@ def test_assistant_intents_rbac_and_optional_llm(client, monkeypatch):
             effective_groups=["finance_group", "all_employees"],
         )
     )
-    assert not any(t["full_name"] == "main.hr.compensation_bands" for t in fin_hr["tables"])
+    assert not any(t["full_name"] == "research_org.hr.compensation_bands" for t in fin_hr["tables"])
     assert not any(d["dashboard_id"] == "db-compensation-equity" and d["has_access"] for d in fin_hr["dashboards"])
 
     # access_help intent surfaces discoverable restricted HR dashboard with steward guidance
     acc_help = asyncio.run(
         assistant.answer_where_to_find(
             intent="access_help",
-            question="workforce headcount attrition",
+            question="workforce headcount positions",
             effective_groups=["finance_group", "all_employees"],
         )
     )
     assert acc_help["recommended_action"] == "Request workspace access"
-    assert "sophie.tremblay@acme.com" in acc_help["summary"]
+    assert "hr.steward@research-org.ca" in acc_help["summary"]
 
     # Optional LLM enrichment succeeds on 200 and falls back cleanly on error
     monkeypatch.setenv("ASSISTANT_LLM_ENDPOINT", "https://llm.internal/v1/summarize")
@@ -542,14 +540,14 @@ def test_assistant_intents_rbac_and_optional_llm(client, monkeypatch):
         )
     )
     assert llm_fallback["used_llm"] is False
-    assert "Operating Margin & Budget Variance" in llm_fallback["summary"]
+    assert "Grant Budget & Encumbrance Variance" in llm_fallback["summary"]
 
 
 def test_analytics_events_insights_outbox_and_csv(client):
     """Verify event recording, utilization aggregation, outbox enqueueing, and CSV serialization."""
     ev_id = analytics.record_event(
         user_oid="mock-oid-finance",
-        user_email="chloe.ouellet@acme.com",
+        user_email="finance.user@research-org.ca",
         department="Finance",
         user_groups=["finance_group"],
         event_type="search",
@@ -564,7 +562,7 @@ def test_analytics_events_insights_outbox_and_csv(client):
     assert insights["summary"]["total_events"] >= 1
     assert any(z["query"] == "unmapped_metric_xyz" for z in insights["zero_result_queries"])
 
-    queued = analytics.enqueue_databricks_utilization_sync("admin@acme.com")
+    queued = analytics.enqueue_databricks_utilization_sync("admin@research-org.ca")
     assert queued["status"] == "pending"
     assert queued["pending_queue_depth"] >= 1
     assert queued["target_table"].endswith("portal_utilization_events")
@@ -586,13 +584,36 @@ def test_analytics_events_insights_outbox_and_csv(client):
     assert any(r[0] == ev_id for r in rows[1:])
 
 
+def test_joint_demo_keeps_dictionary_failures_out_of_local_catalog(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    personas = tmp_path / "personas.json"
+    fin_without_desc = {k: v for k, v in auth.MOCK_PERSONAS["finance"].items() if k not in {"id", "description"}}
+    personas.write_text(json.dumps({"finance": fin_without_desc}), encoding="utf-8")
+    monkeypatch.setenv("DD_DEMO_PERSONAS_PATH", str(personas))
+    monkeypatch.setenv("DD_API_URL", "")
+
+    loaded = auth.get_mock_personas()
+    assert loaded["finance"]["description"] == auth.MOCK_PERSONAS["finance"]["description"]
+
+    groups = ["finance_group"]
+    assert asyncio.run(dd_client.list_authorized_tables(groups)) is None
+    assert asyncio.run(dd_client.search_tables("grant_awards", groups)) == []
+    assert asyncio.run(dd_client.get_table_detail("research_org.finance.grant_awards", groups)) is None
+    response = client.get("/api/v1/portal/bootstrap", headers={"Authorization": "Bearer mock-finance"})
+    assert response.status_code == 200
+    assert response.json()["dictionary_catalog_available"] is False
+    assert response.json()["tables"] == []
+    assert response.json()["workspaces"]
+
+
 def test_dd_client_fallback_chain_and_simulation_bypass(client, tmp_path, monkeypatch):
     """Verify ``dd-api`` HTTP path, simulation bypass, shared ``dict.duckdb`` RO path, and demo fallback."""
     # 1. Column-level search in local demo UC tables
     col_matches = asyncio.run(
-        dd_client.search_tables("actual_amount_usd", ["finance_group"])
+        dd_client.search_tables("committed_amount_cad", ["finance_group"])
     )
-    assert any(t["full_name"] == "main.finance.budget_variance" for t in col_matches)
+    assert any(t["full_name"] == "research_org.finance.encumbrances" for t in col_matches)
 
     # Malformed table name returns None
     assert asyncio.run(dd_client.get_table_detail("invalid_table", ["admin_group"])) is None
@@ -667,6 +688,114 @@ def test_dd_client_fallback_chain_and_simulation_bypass(client, tmp_path, monkey
     assert [t["full_name"] for t in sim_tables] == ["main.shared.revenue_daily"]
 
 
+def test_dd_client_forwards_enriched_metadata(client, monkeypatch):
+    """Verify ``dd_client`` forwards enriched metadata fields from ``dd-api`` responses."""
+    monkeypatch.setenv("DD_API_URL", "http://dd-api.internal:8080")
+    monkeypatch.setenv("DD_APP_URL", "http://dd-app.internal:8501")
+
+    class EnrichedDDClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            req = httpx.Request("GET", url)
+            if url.endswith("/api/v1/tables"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": "research_org.finance.grant_awards",
+                            "catalog_name": "research_org",
+                            "schema_name": "finance",
+                            "table_name": "grant_awards",
+                            "steward_email": "finance.steward@research-org.ca",
+                        }
+                    ],
+                    request=req,
+                )
+            if url.endswith("/api/v1/search"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": "research_org.finance.encumbrances",
+                            "description": "Committed but unspent funds.",
+                            "steward_email": "finance.steward@research-org.ca",
+                            "domain": "Finance",
+                            "dq_score": "88",
+                            "dq_status": "PASS",
+                        }
+                    ],
+                    request=req,
+                )
+            if url.endswith("/api/v1/tables/research_org/finance/grant_awards"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "full_name": "research_org.finance.grant_awards",
+                        "description": "Awarded grants with funding amounts and sponsor details",
+                        "steward_email": "finance.steward@research-org.ca",
+                        "domain": "Finance",
+                        "dq_score": "70",
+                        "dq_status": "WARN",
+                        "columns": [
+                            {"column_name": "grant_id", "data_type": "VARCHAR", "description": "Grant identifier"}
+                        ],
+                    },
+                    request=req,
+                )
+            return httpx.Response(404, request=req)
+
+    monkeypatch.setattr(dd_client.httpx, "AsyncClient", EnrichedDDClient)
+
+    listed = asyncio.run(
+        dd_client.list_authorized_tables(
+            ["finance_group"],
+            bearer_token="tok",
+            pinned_ids={"research_org.finance.grant_awards"},
+        )
+    )
+    assert listed is not None
+    assert listed[0]["domain"] == "Finance"
+    assert listed[0]["steward_email"] == "finance.steward@research-org.ca"
+    assert listed[0]["is_pinned"] is True
+
+    searched = asyncio.run(
+        dd_client.search_tables(
+            "encumbrances",
+            ["finance_group"],
+            bearer_token="tok",
+            pinned_ids={"research_org.finance.encumbrances"},
+        )
+    )
+    assert searched[0]["steward_email"] == "finance.steward@research-org.ca"
+    assert searched[0]["domain"] == "Finance"
+    assert searched[0]["dq_score"] == "88"
+    assert searched[0]["dq_status"] == "PASS"
+    assert searched[0]["is_pinned"] is True
+
+    detail = asyncio.run(
+        dd_client.get_table_detail(
+            "research_org.finance.grant_awards",
+            ["finance_group"],
+            bearer_token="tok",
+        )
+    )
+    assert detail is not None
+    assert detail["description"] == "Awarded grants with funding amounts and sponsor details"
+    assert detail["steward_email"] == "finance.steward@research-org.ca"
+    assert detail["domain"] == "Finance"
+    assert detail["dq_score"] == "70"
+    assert detail["dq_status"] == "WARN"
+    assert len(detail["columns"]) == 1
+
+
 def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypatch):
     """Live Power BI sync updates remote fields while preserving curated metadata & ACLs."""
     monkeypatch.setenv("PBI_TENANT_ID", "pbi-tenant")
@@ -738,7 +867,7 @@ def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypat
             return httpx.Response(404, request=req)
 
     monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", FakePbiClient)
-    res = asyncio.run(pbi_sync.run_powerbi_sync("admin@acme.com"))
+    res = asyncio.run(pbi_sync.run_powerbi_sync("admin@research-org.ca"))
     assert res["sync_mode"] == "live_powerbi_rest_api"
     assert res["workspaces_checked"] == 2
     assert res["dashboards_updated"] == 2
@@ -750,11 +879,11 @@ def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypat
     }
     bv = admin_db["db-budget-variance"]
     assert bv["name"] == "Operating Margin & Variance (PBI)"
-    assert bv["steward_email"] == "chloe.ouellet@acme.com"
+    assert bv["steward_email"] == "finance.steward@research-org.ca"
     assert bv["domain"] == "Finance"
     assert bv["is_featured"] is True
-    assert "main.finance.budget_variance" in bv["linked_tables"]
-    assert set(bv["required_groups"]) == {"finance_group", "executive_group", "admin_group"}
+    assert "research_org.finance.grant_awards" in bv["linked_tables"]
+    assert set(bv["required_groups"]) == {"finance_group", "admin_group"}
 
     # Newly discovered workspace defaults to admin_group only
     new_ws_id = f"ws-{new_ws_guid[:8]}"
@@ -769,7 +898,7 @@ def test_pbi_sync_live_preserves_curated_fields_and_falls_back(client, monkeypat
             raise httpx.ConnectError("Power BI unreachable")
 
     monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", BrokenPbiClient)
-    fallback = asyncio.run(pbi_sync.run_powerbi_sync("admin@acme.com"))
+    fallback = asyncio.run(pbi_sync.run_powerbi_sync("admin@research-org.ca"))
     assert fallback["sync_mode"] == "curated_hybrid_reconciliation"
 
 
@@ -817,7 +946,7 @@ def test_pbi_sync_uses_configured_admin_groups(client, monkeypatch):
             return httpx.Response(404, request=req)
 
     monkeypatch.setattr(pbi_sync.httpx, "AsyncClient", CustomAdminPbiClient)
-    res = asyncio.run(pbi_sync.run_powerbi_sync("admin@acme.com"))
+    res = asyncio.run(pbi_sync.run_powerbi_sync("admin@research-org.ca"))
     assert res["sync_mode"] == "live_powerbi_rest_api"
 
     new_ws_id = f"ws-{new_ws_guid[:8]}"
@@ -1038,7 +1167,7 @@ def test_entra_oidc_bff_login_and_callback_flow(client, monkeypatch):
     id_tok = jwt.encode(
         {
             "oid": "oid-oidc-user",
-            "preferred_username": "oidc.user@acme.com",
+            "preferred_username": "oidc.user@research-org.ca",
             "name": "OIDC User",
             "groups": ["finance_group"],
             "aud": "client-oidc",
@@ -1054,7 +1183,7 @@ def test_entra_oidc_bff_login_and_callback_flow(client, monkeypatch):
     acc_tok = jwt.encode(
         {
             "oid": "oid-oidc-user",
-            "preferred_username": "oidc.user@acme.com",
+            "preferred_username": "oidc.user@research-org.ca",
             "name": "OIDC User",
             "groups": ["finance_group"],
             "aud": "api://dataportal-oidc",
@@ -1130,8 +1259,8 @@ def test_jwks_kid_rotation_refresh_and_empty_subject_rejection(monkeypatch):
     rotated_token = jwt.encode(
         {
             "oid": "oid-rot-1",
-            "preferred_username": "rot@acme.com",
-            "groups": ["sales_group"],
+            "preferred_username": "rot@research-org.ca",
+            "groups": ["research_group"],
             "aud": "api://rot",
             "iss": "https://login.microsoftonline.com/tenant-rot/v2.0",
             "iat": now - 10,
@@ -1150,8 +1279,8 @@ def test_jwks_kid_rotation_refresh_and_empty_subject_rejection(monkeypatch):
         {
             "oid": "   ",
             "sub": "",
-            "preferred_username": "ghost@acme.com",
-            "groups": ["sales_group"],
+            "preferred_username": "ghost@research-org.ca",
+            "groups": ["research_group"],
             "aud": "api://rot",
             "iss": "https://login.microsoftonline.com/tenant-rot/v2.0",
             "iat": now - 10,
@@ -1178,7 +1307,7 @@ def test_csv_formula_injection_sanitization(client):
     for q in payloads:
         analytics.record_event(
             user_oid="mock-oid-finance",
-            user_email="chloe.ouellet@acme.com",
+            user_email="finance.user@research-org.ca",
             department="Finance",
             user_groups=["finance_group"],
             event_type="search",
@@ -1209,7 +1338,7 @@ def test_url_scheme_validation_in_catalog_and_pbi_sync(client, monkeypatch):
                 "name": "Unsafe Workspace",
                 "description": "Reject bad URL scheme",
                 "domain": "Enterprise",
-                "steward_email": "admin@acme.com",
+                "steward_email": "admin@research-org.ca",
                 "workspace_url": bad_url,
                 "groups": ["admin_group"],
             },
@@ -1225,7 +1354,7 @@ def test_url_scheme_validation_in_catalog_and_pbi_sync(client, monkeypatch):
                 "description": "Reject bad URL scheme",
                 "embed_or_deep_url": bad_url,
                 "domain": "Enterprise",
-                "steward_email": "admin@acme.com",
+                "steward_email": "admin@research-org.ca",
                 "groups": ["admin_group"],
             },
         )
@@ -1282,7 +1411,7 @@ def test_preferences_events_assistant_guards_and_dynamic_announcements(client, m
     admin_headers = {"Authorization": "Bearer mock-admin"}
 
     # Hidden non-discoverable workspace & nonexistent table rejected with 404 on /preferences and /events
-    for asset_type, asset_id in [("workspace", "ws-platform-finops"), ("table", "main.hr.compensation_bands")]:
+    for asset_type, asset_id in [("workspace", "ws-platform-finops"), ("table", "research_org.hr.compensation_bands")]:
         pref = client.post(
             "/api/v1/portal/preferences",
             headers=fin_headers,
@@ -1361,7 +1490,7 @@ def test_preferences_events_assistant_guards_and_dynamic_announcements(client, m
             "name": "Legal Compliance Hub",
             "description": "Legal regulatory reporting.",
             "domain": "Legal",
-            "steward_email": "legal@acme.com",
+            "steward_email": "legal@research-org.ca",
             "workspace_url": "https://app.powerbi.com/groups/legal-01",
             "groups": ["legal_compliance_group"],
         },

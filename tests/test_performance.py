@@ -107,7 +107,7 @@ def test_api_latency_budgets(perf_client: TestClient):
         ("GET", "/api/v1/portal/bootstrap", {"headers": finance_headers}, 150.0, 300.0),
         ("GET", "/api/v1/portal/workspaces", {"headers": finance_headers}, 100.0, 200.0),
         ("GET", "/api/v1/portal/dashboards", {"headers": finance_headers}, 100.0, 200.0),
-        ("GET", "/api/v1/portal/search?q=ltv", {"headers": finance_headers}, 150.0, 300.0),
+        ("GET", "/api/v1/portal/search?q=grant", {"headers": finance_headers}, 150.0, 300.0),
         (
             "POST",
             "/api/v1/portal/assistant",
@@ -144,7 +144,7 @@ def test_api_latency_budgets(perf_client: TestClient):
 def test_concurrent_load_and_duckdb_lock_contention(perf_client: TestClient):
     """Simulate concurrent reads, telemetry event writes, and searches under ``_DB_LOCK``."""
     finance_headers = {"Authorization": "Bearer mock-finance"}
-    sales_headers = {"Authorization": "Bearer mock-sales"}
+    research_headers = {"Authorization": "Bearer mock-research"}
 
     # Capture baseline event count before concurrent load.
     conn = get_connection()
@@ -161,11 +161,11 @@ def test_concurrent_load_and_duckdb_lock_contention(perf_client: TestClient):
         elif kind == 1:
             resp = perf_client.post(
                 "/api/v1/portal/events",
-                headers=sales_headers,
+                headers=research_headers,
                 json={
                     "event_type": "dashboard_open",
                     "asset_type": "dashboard",
-                    "asset_id": "db-customer-ltv",
+                    "asset_id": "db-research-portfolio",
                 },
             )
         else:
@@ -221,7 +221,7 @@ def test_sql_pushdown_rbac_scalability(tmp_path: Path, monkeypatch: pytest.Monke
                 f"Scale Workspace {i:03d}",
                 f"Synthetic workspace {i} for RBAC push-down benchmark.",
                 f"Domain-{i % 6}",
-                "steward@acme.com",
+                "steward@research-org.ca",
                 f"00000000-0000-4000-8000-{i:012d}",
                 f"https://app.powerbi.com/groups/scale-{i:03d}",
                 i % 2 == 0,  # 100 discoverable, 100 non-discoverable
@@ -243,12 +243,12 @@ def test_sql_pushdown_rbac_scalability(tmp_path: Path, monkeypatch: pytest.Monke
                 f"11111111-0000-4000-8000-{i:012d}",
                 f"https://app.powerbi.com/reports/scale-{i:03d}",
                 f"Domain-{i % 6}",
-                "steward@acme.com",
+                "steward@research-org.ca",
                 "Daily · 05:00 UTC",
                 now_iso,
                 i % 10 == 0,
                 i % 2 == 0,  # 250 discoverable, 250 non-discoverable
-                json.dumps([f"main.domain{i % 6}.tbl_{i % 20}"]),
+                json.dumps([f"research_org.domain{i % 6}.tbl_{i % 20}"]),
                 json.dumps(["Scale", f"Tag-{i % 8}"]),
                 now_iso,
                 now_iso,

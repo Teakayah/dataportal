@@ -124,7 +124,8 @@ async def bootstrap(
         dd_app_url=get_dd_app_url(),
         workspaces=workspaces,
         dashboards=dashboards,
-        tables=tables,
+        tables=tables or [],
+        dictionary_catalog_available=tables is not None,
         announcements=announcements,
         pinned_items=pins,
         recent_items=recents,
@@ -132,7 +133,7 @@ async def bootstrap(
         stats={
             "granted_workspaces": granted_ws,
             "granted_dashboards": granted_db,
-            "granted_tables": len(tables),
+            "granted_tables": len(tables or []),
             "last_synced": last_synced,
         },
         available_groups=list_all_known_groups() if user.is_admin else [],

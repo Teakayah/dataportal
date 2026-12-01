@@ -34,10 +34,15 @@ auth:
   # Production deployments should use Entra ID Group Object IDs
   admin_groups:
     - admin_group
+    - mock_admin_group
   editor_groups:
     - editor_group
     - finance_group
+    - research_group
+    - hr_group
+    - it_group
     - admin_group
+    - mock_admin_group
 
 storage:
   # Companion datadictionnary read-only DuckDB (in Kubernetes: /data/dict.duckdb)
@@ -50,6 +55,10 @@ datadictionary:
   app_url: http://localhost:8501
   # Companion dd-api FastAPI base URL (in Kubernetes: http://dd-api-service:8080; blank uses local fallback)
   api_url: http://localhost:8080
+  # Set true in joint local dev / Compose so table lookups fail closed if dd-api is unreachable
+  api_required: false
+  # Optional Data Dictionary persona manifest (e.g. ../datadictionnary-joint-demo/src/demo/personas.json)
+  demo_personas_path: ""
 
 powerbi:
   # Optional Service Principal credentials for live Power BI REST API sync

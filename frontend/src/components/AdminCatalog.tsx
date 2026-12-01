@@ -69,7 +69,7 @@ export function AdminCatalog({
   const [wsName, setWsName] = useState("");
   const [wsDomain, setWsDomain] = useState("Finance");
   const [wsDesc, setWsDesc] = useState("");
-  const [wsSteward, setWsSteward] = useState("data.steward@acme.com");
+  const [wsSteward, setWsSteward] = useState("data.steward@research-org.ca");
   const [wsUrl, setWsUrl] = useState("https://app.powerbi.com/groups/");
   const [wsGroups, setWsGroups] = useState("finance_group");
   const [wsDiscoverable, setWsDiscoverable] = useState(true);
@@ -79,10 +79,10 @@ export function AdminCatalog({
   const [dbWsId, setDbWsId] = useState(workspaces[0]?.workspace_id || "ws-enterprise-kpis");
   const [dbDomain, setDbDomain] = useState("Finance");
   const [dbDesc, setDbDesc] = useState("");
-  const [dbSteward, setDbSteward] = useState("data.steward@acme.com");
+  const [dbSteward, setDbSteward] = useState("data.steward@research-org.ca");
   const [dbUrl, setDbUrl] = useState("https://app.powerbi.com/groups/");
   const [dbGroups, setDbGroups] = useState("finance_group");
-  const [dbTables, setDbTables] = useState("main.finance.budget_variance");
+  const [dbTables, setDbTables] = useState("research_org.finance.grant_awards");
   const [dbFeatured, setDbFeatured] = useState(false);
 
   // Announcement form state

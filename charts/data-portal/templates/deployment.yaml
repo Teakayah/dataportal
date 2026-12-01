@@ -1,4 +1,7 @@
 {{- $origins := "" -}}
+{{- if and .Values.app.demoPersonasConfigMap (or (ne .Values.app.environment "development") (not .Values.app.enableMockAuth)) -}}
+{{- fail "a shared demo persona ConfigMap requires development mock authentication" -}}
+{{- end -}}
 {{- if .Values.app.allowedOrigins -}}
 {{- $origins = join "," .Values.app.allowedOrigins -}}
 {{- else if .Values.ingress.host -}}
@@ -64,6 +67,12 @@ spec:
               value: {{ .Values.app.ddAppUrl | quote }}
             - name: DD_API_URL
               value: {{ .Values.app.ddApiUrl | quote }}
+            - name: DD_API_REQUIRED
+              value: {{ .Values.app.ddApiRequired | quote }}
+            {{- if .Values.app.demoPersonasConfigMap }}
+            - name: DD_DEMO_PERSONAS_PATH
+              value: /app/demo/personas.json
+            {{- end }}
             - name: ALLOWED_ORIGINS
               value: {{ $origins | quote }}
             - name: TENANT_ID
@@ -140,6 +149,11 @@ spec:
               mountPath: {{ .Values.persistence.mountPath }}
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.app.demoPersonasConfigMap }}
+            - name: demo-personas
+              mountPath: /app/demo
+              readOnly: true
+            {{- end }}
           startupProbe:
             httpGet:
               path: {{ .Values.probes.startup.path }}
@@ -174,6 +188,11 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
+        {{- with .Values.app.demoPersonasConfigMap }}
+        - name: demo-personas
+          configMap:
+            name: {{ . }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -125,6 +125,7 @@ export interface DictionaryTableDetail {
   steward_email: string | null;
   domain: string | null;
   dq_score: string | null;
+  dq_status?: string | null;
   columns: ColumnInfo[];
   dd_app_link: string;
 }
@@ -158,6 +159,7 @@ export interface AccessRequestOut {
 export interface BootstrapResponse {
   user: UserProfile;
   dd_app_url: string;
+  dictionary_catalog_available?: boolean;
   workspaces: WorkspaceOut[];
   dashboards: DashboardOut[];
   tables: DictionaryTableSummary[];

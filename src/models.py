@@ -147,6 +147,7 @@ class DictionaryTableDetail(BaseModel):
     steward_email: Optional[str] = None
     domain: Optional[str] = None
     dq_score: Optional[str] = None
+    dq_status: Optional[str] = None
     columns: list[ColumnInfo] = Field(default_factory=list)
     dd_app_link: str
 
@@ -316,6 +317,7 @@ class BootstrapResponse(BaseModel):
 
     user: UserProfile
     dd_app_url: str
+    dictionary_catalog_available: bool = True
     workspaces: list[WorkspaceOut]
     dashboards: list[DashboardOut]
     tables: list[DictionaryTableSummary]

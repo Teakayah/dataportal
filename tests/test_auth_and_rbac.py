@@ -23,10 +23,10 @@ def test_pushdown_rbac_per_department(client):
     assert fin_ws == {"ws-enterprise-kpis", "ws-finance-treasury"}
     assert fin_data["available_groups"] == []
     assert "db-budget-variance" in fin_db
-    assert "db-customer-ltv" in fin_db
+    assert "db-treasury-cashflow" in fin_db
     assert "db-workforce-headcount" not in fin_db
-    assert "main.finance.budget_variance" in fin_tbl
-    assert "main.hr.compensation_bands" not in fin_tbl
+    assert "research_org.finance.grant_awards" in fin_tbl
+    assert "research_org.hr.compensation_bands" not in fin_tbl
 
     adm = client.get(
         "/api/v1/portal/bootstrap",
@@ -68,7 +68,7 @@ def test_discoverable_workspaces_and_hidden_assets(client):
     assert locked_ws["pbi_workspace_guid"] == ""
     assert locked_ws["workspace_url"] == ""
     assert locked_ws["required_groups"] == []
-    assert locked_ws["steward_email"] == "sophie.tremblay@acme.com"
+    assert locked_ws["steward_email"] == "hr.steward@research-org.ca"
 
     # Discoverable restricted dashboards also scrub URLs, GUIDs, linked_tables, and required_groups
     db_resp = client.get(
@@ -90,15 +90,15 @@ def test_discoverable_workspaces_and_hidden_assets(client):
 
 def test_table_inspection_enforces_rbac(client):
     ok = client.get(
-        "/api/v1/portal/tables/main/finance/budget_variance",
+        "/api/v1/portal/tables/research_org/finance/grant_awards",
         headers={"Authorization": "Bearer mock-finance"},
     )
     assert ok.status_code == 200
-    assert ok.json()["full_name"] == "main.finance.budget_variance"
+    assert ok.json()["full_name"] == "research_org.finance.grant_awards"
     assert len(ok.json()["columns"]) >= 3
 
     denied = client.get(
-        "/api/v1/portal/tables/main/hr/compensation_bands",
+        "/api/v1/portal/tables/research_org/hr/compensation_bands",
         headers={"Authorization": "Bearer mock-finance"},
     )
     assert denied.status_code == 404
@@ -130,7 +130,7 @@ def test_admin_simulator_and_non_admin_rejection(client):
         )
         assert forbidden.status_code == 403
 
-    # it_group is not an admin under default ADMIN_GROUPS=admin_group
+    # it_group is not an admin under default ADMIN_GROUPS
     assert (
         client.get(
             "/api/v1/admin/analytics",
@@ -138,3 +138,34 @@ def test_admin_simulator_and_non_admin_rejection(client):
         ).status_code
         == 403
     )
+
+
+def test_seeded_dashboards_linked_tables_and_pins_authorized(client):
+    """Every seeded dashboard's linked_tables and default pins are valid research_org.* tables authorized for its persona."""
+    for persona in ("finance", "research", "hr", "it", "admin"):
+        headers = {"Authorization": f"Bearer mock-{persona}"}
+        boot = client.get("/api/v1/portal/bootstrap", headers=headers)
+        assert boot.status_code == 200
+        data = boot.json()
+        authorized_tables = {t["full_name"] for t in data["tables"]}
+        authorized_dashboards = {d["dashboard_id"] for d in data["dashboards"]}
+
+        for dash in data["dashboards"]:
+            assert dash["has_access"] is True
+            for tbl in dash["linked_tables"]:
+                assert tbl.startswith("research_org."), f"Unexpected table catalog in {dash['dashboard_id']}: {tbl}"
+                assert tbl in authorized_tables, (
+                    f"{persona} dashboard {dash['dashboard_id']} links unauthorized table {tbl}"
+                )
+                c, s, t = tbl.split(".")
+                detail = client.get(f"/api/v1/portal/tables/{c}/{s}/{t}", headers=headers)
+                assert detail.status_code == 200, (
+                    f"{persona} failed table detail for {tbl} linked from {dash['dashboard_id']}"
+                )
+
+        for pin in data["pinned_items"]:
+            if pin["asset_type"] == "dashboard":
+                assert pin["asset_id"] in authorized_dashboards
+            elif pin["asset_type"] == "table":
+                assert pin["asset_id"].startswith("research_org.")
+                assert pin["asset_id"] in authorized_tables

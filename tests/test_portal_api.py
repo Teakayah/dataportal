@@ -5,13 +5,13 @@ from src.db import get_connection
 
 def test_unified_search_and_zero_result_tracking(client):
     res = client.get(
-        "/api/v1/portal/search?q=ltv",
+        "/api/v1/portal/search?q=grant",
         headers={"Authorization": "Bearer mock-finance"},
     )
     assert res.status_code == 200
     data = res.json()
-    assert any(d["dashboard_id"] == "db-customer-ltv" for d in data["dashboards"])
-    assert any(t["full_name"] == "main.sales.customer_ltv" for t in data["tables"])
+    assert any(d["dashboard_id"] == "db-budget-variance" for d in data["dashboards"])
+    assert any(t["full_name"] == "research_org.finance.grant_awards" for t in data["tables"])
 
     # Searching HR-only term as Finance returns 0 and logs a zero-result gap
     zero = client.get(
@@ -36,45 +36,45 @@ def test_guided_assistant_recommendations(client):
         json={
             "intent": "kpi_dashboard",
             "domain": "Finance",
-            "question": "Where can I inspect operating margin and budget variance?",
+            "question": "Where can I inspect grant awards and encumbrance budget variance?",
         },
     )
     assert res.status_code == 200
     body = res.json()
     assert any(d["dashboard_id"] == "db-budget-variance" for d in body["dashboards"])
-    assert any(t["full_name"] == "main.finance.budget_variance" for t in body["tables"])
-    assert any(s["steward_email"] == "chloe.ouellet@acme.com" for s in body["stewards"])
+    assert any(t["full_name"] == "research_org.finance.grant_awards" for t in body["tables"])
+    assert any(s["steward_email"] == "finance.steward@research-org.ca" for s in body["stewards"])
 
 
 def test_personalization_pins_and_recents(client):
-    headers = {"Authorization": "Bearer mock-sales"}
+    headers = {"Authorization": "Bearer mock-research"}
 
     add_pin = client.post(
         "/api/v1/portal/preferences",
         headers=headers,
-        json={"asset_type": "dashboard", "asset_id": "db-order-funnel", "pref_type": "pin"},
+        json={"asset_type": "dashboard", "asset_id": "db-experiment-velocity", "pref_type": "pin"},
     )
     assert add_pin.status_code == 200
     pins = add_pin.json()["pinned_items"]
-    assert any(p["asset_id"] == "db-order-funnel" for p in pins)
+    assert any(p["asset_id"] == "db-experiment-velocity" for p in pins)
 
     # Opening a dashboard logs recent + telemetry
     ev = client.post(
         "/api/v1/portal/events",
         headers=headers,
-        json={"event_type": "dashboard_open", "asset_type": "dashboard", "asset_id": "db-order-funnel"},
+        json={"event_type": "dashboard_open", "asset_type": "dashboard", "asset_id": "db-experiment-velocity"},
     )
     assert ev.status_code == 200
 
     boot = client.get("/api/v1/portal/bootstrap", headers=headers).json()
-    assert any(r["asset_id"] == "db-order-funnel" for r in boot["recent_items"])
+    assert any(r["asset_id"] == "db-experiment-velocity" for r in boot["recent_items"])
 
     del_pin = client.delete(
-        "/api/v1/portal/preferences?asset_type=dashboard&asset_id=db-order-funnel&pref_type=pin",
+        "/api/v1/portal/preferences?asset_type=dashboard&asset_id=db-experiment-velocity&pref_type=pin",
         headers=headers,
     )
     assert del_pin.status_code == 200
-    assert not any(p["asset_id"] == "db-order-funnel" for p in del_pin.json()["pinned_items"])
+    assert not any(p["asset_id"] == "db-experiment-velocity" for p in del_pin.json()["pinned_items"])
 
 
 def test_access_request_workflow(client):
@@ -91,7 +91,7 @@ def test_access_request_workflow(client):
     assert req.status_code == 201
     created = req.json()
     assert created["status"] == "pending"
-    assert created["steward_email"] == "sophie.tremblay@acme.com"
+    assert created["steward_email"] == "hr.steward@research-org.ca"
 
     mine = client.get("/api/v1/portal/access-requests/mine", headers=headers).json()
     assert any(r["request_id"] == created["request_id"] for r in mine)
@@ -147,7 +147,7 @@ def test_dashboards_workspace_filter_and_simulation_telemetry_suppression(client
     assert ev.status_code == 200
     assert ev.json() == {"status": "ignored_during_simulation"}
 
-    assert client.get("/api/v1/portal/search?q=ltv", headers=sim_headers).status_code == 200
+    assert client.get("/api/v1/portal/search?q=grant", headers=sim_headers).status_code == 200
     assert (
         client.post(
             "/api/v1/portal/assistant",

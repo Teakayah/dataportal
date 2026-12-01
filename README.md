@@ -57,12 +57,14 @@ Copy `.env.example` to `.env` for local development. All variables are read dyna
 | `CLIENT_SECRET` | `""` | Entra ID client secret for OIDC configuration. |
 | `API_AUDIENCE` | `""` (falls back to `CLIENT_ID`) | Expected `aud` claim when decoding Entra ID RS256 JWTs. |
 | `REDIRECT_URI` | `http://localhost:8000/api/v1/auth/callback` | OIDC redirect URI. |
-| `ADMIN_GROUPS` | `admin_group` | Comma-separated Entra group IDs/names granted administrator privileges (`require_admin`, catalog CRUD, analytics, simulator). |
-| `EDITOR_GROUPS` | `editor_group,finance_group,admin_group` | Comma-separated Entra group IDs/names granted editor role (`UserProfile.is_editor`). |
+| `ADMIN_GROUPS` | `admin_group,mock_admin_group` | Comma-separated Entra group IDs/names granted administrator privileges (`require_admin`, catalog CRUD, analytics, simulator). |
+| `EDITOR_GROUPS` | `editor_group,finance_group,research_group,hr_group,it_group,admin_group,mock_admin_group` | Comma-separated Entra group IDs/names granted editor role (`UserProfile.is_editor`). |
 | `DUCKDB_CATALOG_PATH` | `./data/dict.duckdb` | Path to shared read-only `datadictionnary` DuckDB (`tables_metadata` + `permissions_cache`) for Tier 2 fallback. |
 | `USER_DATA_PATH` | `./data/portal_user_data.duckdb` | Path to Data Portal's DuckDB store (`user_data.*`). |
 | `DD_APP_URL` | `http://localhost:8501` | Companion Data Dictionary UI URL (`/dictionary` in Kubernetes). |
 | `DD_API_URL` | `http://localhost:8080` (`.env.example`) / `""` (`src/config.py`) | Companion `dd-api` base URL (`http://dd-api-service:8080` in Kubernetes); leave blank to use local DuckDB fallback. |
+| `DD_API_REQUIRED` | `false` | Set `true` for joint local dev or Compose so Dictionary's API is the sole catalog source and Portal shows an unavailable notice if the API cannot return the user's catalog. |
+| `DD_DEMO_PERSONAS_PATH` | `""` | Path to Data Dictionary's shared persona manifest (`src/demo/personas.json`) for joint local dev / Compose. Enables the shared 5 demo identities and implies `DD_API_REQUIRED=true`. |
 | `PBI_TENANT_ID` | `""` | Optional Power BI Service Principal tenant ID for live `/v1.0/myorg/groups` sync. |
 | `PBI_CLIENT_ID` | `""` | Optional Power BI Service Principal client ID. |
 | `PBI_CLIENT_SECRET` | `""` | Optional Power BI Service Principal client secret. |
@@ -117,7 +119,9 @@ cp .env.example .env
 uvicorn src.main:app --host 0.0.0.0 --port 8000 --env-file .env --reload
 ```
 
-Open `http://localhost:8000` and select any development Entra persona (`Finance`, `Sales`, `HR`, `Research`, `IT`, `Executive`, or `Portal Administrator`).
+Open `http://localhost:8000` and select any development Entra persona (`Finance`, `Research`, `HR`, `IT`, or `Admin`).
+
+For **joint local development** alongside Data Dictionary (`dd-api`), set `DD_API_URL=http://localhost:8080`, `DD_API_REQUIRED=true`, and `DD_DEMO_PERSONAS_PATH=../datadictionnary/src/demo/personas.json` in `.env` so both services share the exact 5 `@research-org.ca` personas and Portal queries Dictionary's REST API exclusively.
 
 ## Testing
 

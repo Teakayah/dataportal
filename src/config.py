@@ -72,12 +72,17 @@ def parse_group_set(raw: str) -> frozenset[str]:
 
 def get_admin_groups() -> frozenset[str]:
     """Return the set of Entra group IDs/names granted portal administrator privileges."""
-    return parse_group_set(os.getenv("ADMIN_GROUPS", "admin_group"))
+    return parse_group_set(os.getenv("ADMIN_GROUPS", "admin_group,mock_admin_group"))
 
 
 def get_editor_groups() -> frozenset[str]:
     """Return the set of Entra group IDs/names granted editor privileges."""
-    return parse_group_set(os.getenv("EDITOR_GROUPS", "editor_group,finance_group,admin_group"))
+    return parse_group_set(
+        os.getenv(
+            "EDITOR_GROUPS",
+            "editor_group,finance_group,research_group,hr_group,it_group,admin_group,mock_admin_group",
+        )
+    )
 
 
 def get_duckdb_catalog_path() -> str:
@@ -98,6 +103,15 @@ def get_dd_app_url() -> str:
 def get_dd_api_url() -> str:
     """Return the base URL for the companion Data Dictionary REST API, or empty string if unconfigured."""
     return os.getenv("DD_API_URL", "").strip().rstrip("/")
+
+
+def get_dd_demo_personas_path() -> str:
+    """Enable shared demo identities only when development mock auth is enabled."""
+    return os.getenv("DD_DEMO_PERSONAS_PATH", "").strip() if is_mock_auth_enabled() else ""
+
+
+def dictionary_api_required() -> bool:
+    return bool(get_dd_demo_personas_path()) or os.getenv("DD_API_REQUIRED", "").strip().lower() == "true"
 
 
 def get_allowed_origins() -> list[str]:

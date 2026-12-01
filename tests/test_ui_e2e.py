@@ -103,39 +103,39 @@ def test_portal_editorial_ui_end_to_end(live_server: str):
             assert forbidden not in home_text, f"Found unexpected technical term '{forbidden}' on Home page"
 
         # Inspect a linked dataset definition in native <dialog>
-        page.locator("button.table-pill", has_text="Budget Variance").first.click()
-        page.wait_for_selector("dialog[open] >> text=actual_amount_usd")
-        assert page.locator("dialog[open]").inner_text().find("actual_amount_usd") >= 0
+        page.locator("button.table-pill", has_text="Grant Awards").first.click()
+        page.wait_for_selector("dialog[open] >> text=award_amount_cad")
+        assert page.locator("dialog[open]").inner_text().find("award_amount_cad") >= 0
         page.get_by_role("button", name="Close table preview").click()
 
         # Activate Role Preview Simulator and preview HR view
         page.get_by_role("button", name="Simulate access").click()
         page.locator(".simulator-bar").get_by_role("button", name="HR", exact=True).click()
-        page.wait_for_selector("text=Workforce Headcount & Attrition")
+        page.wait_for_selector("text=Workforce Headcount & Positions")
 
         # Verify Dashboards tab shows HR workspace only by default, and discoverable toggle shows Finance
         page.locator(".portal-nav button", has_text="Dashboards").click()
         page.wait_for_selector("text=People & Culture (Confidential HR)")
         page.get_by_label("Include other teams' workspaces to request access").check()
-        page.wait_for_selector("text=Finance & Treasury Analytics")
+        page.wait_for_selector("text=Finance & Grant Administration")
 
         # Reset back to full role view
         page.get_by_role("button", name="Reset view", exact=True).click()
         page.wait_for_selector("text=Platform FinOps & Reliability")
 
-        # Navigate to Search and search "ltv"
+        # Navigate to Search and search "grant"
         page.locator(".portal-nav button", has_text="Search").click()
         search_input = page.get_by_label("Unified search query")
-        search_input.fill("ltv")
+        search_input.fill("grant")
         page.locator("form.search-box button[type='submit']").click()
-        page.wait_for_selector("text=Customer LTV & Cohort Retention")
-        page.wait_for_selector("text=Customer LTV")
+        page.wait_for_selector("text=Grant Budget & Encumbrance Variance")
+        page.wait_for_selector("text=Grant Awards")
 
         # Navigate to Guided Helper
         page.locator(".portal-nav button", has_text="Guided Helper").click()
-        page.locator("#assistant-question").fill("operating margin budget variance")
+        page.locator("#assistant-question").fill("grant budget encumbrance variance")
         page.get_by_role("button", name="Find matching resources").click()
-        page.wait_for_selector("text=Operating Margin & Budget Variance")
+        page.wait_for_selector("text=Grant Budget & Encumbrance Variance")
 
         # Toggle French locale and back to English
         page.get_by_role("button", name="Toggle language").click()

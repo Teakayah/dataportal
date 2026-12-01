@@ -57,7 +57,8 @@ def test_env_example_aligns_with_config_py():
     assert env_example["ENVIRONMENT"] == "development"
     assert env_example["ENABLE_MOCK_AUTH"] == "true"
     assert env_example["DEMO_DATA"] == "true"
-    assert env_example["ADMIN_GROUPS"] == "admin_group"
+    assert env_example["ADMIN_GROUPS"] == "admin_group,mock_admin_group"
+    assert env_example["EDITOR_GROUPS"] == "editor_group,finance_group,research_group,hr_group,it_group,admin_group,mock_admin_group"
     assert env_example["ALLOWED_ORIGINS"] != "*"
     assert "http://localhost:8000" in env_example["ALLOWED_ORIGINS"]
 
@@ -67,8 +68,12 @@ def test_config_parsers_and_fallbacks(monkeypatch):
     assert config.parse_group_set(" a , , b ,c ") == frozenset({"a", "b", "c"})
 
     monkeypatch.delenv("ADMIN_GROUPS", raising=False)
-    assert config.get_admin_groups() == frozenset({"admin_group"})
+    assert config.get_admin_groups() == frozenset({"admin_group", "mock_admin_group"})
     assert "it_group" not in config.get_admin_groups()
+    monkeypatch.delenv("EDITOR_GROUPS", raising=False)
+    assert config.get_editor_groups() == frozenset(
+        {"editor_group", "finance_group", "research_group", "hr_group", "it_group", "admin_group", "mock_admin_group"}
+    )
 
     monkeypatch.setenv("CLIENT_ID", "client-123")
     monkeypatch.setenv("API_AUDIENCE", "")

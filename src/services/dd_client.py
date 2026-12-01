@@ -10,7 +10,7 @@ from urllib.parse import quote
 import duckdb
 import httpx
 
-from src.config import get_dd_api_url, get_dd_app_url, get_duckdb_catalog_path
+from src.config import dictionary_api_required, get_dd_api_url, get_dd_app_url, get_duckdb_catalog_path
 from src.db import _DB_LOCK, _group_placeholders, get_connection
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ def _query_local_uc_tables(
                             "table_type": r[5] or "TABLE",
                             "dq_score": "—",
                             "dq_status": "PASS",
-                            "steward_email": "data.steward@acme.com",
+                            "steward_email": "data.steward@research-org.ca",
                             "domain": str(r[2]).title(),
                             "updated_at": str(r[6]) if r[6] else None,
                             "is_pinned": r[0] in pinned,
@@ -148,11 +148,11 @@ async def list_authorized_tables(
     bearer_token: Optional[str] = None,
     is_simulating: bool = False,
     pinned_ids: Optional[set[str]] = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """List authorized Unity Catalog tables from ``dd-api`` when online, else local DuckDB.
 
-    Bypasses ``dd-api`` when ``is_simulating`` is True so RBAC filtering evaluates
-    against the admin's simulated groups rather than the raw JWT claims.
+    Returns None when the configured API is required and no authorized response is available.
+    The admin simulator bypasses the API to avoid using the admin's original token.
     """
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
@@ -160,7 +160,7 @@ async def list_authorized_tables(
     # effective_groups accurately reflects simulated groups rather than raw token claims.
     if dd_api and bearer_token and not is_simulating:
         try:
-            async with httpx.AsyncClient(timeout=3.5) as client:
+            async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
                     f"{dd_api}/api/v1/tables",
                     headers={"Authorization": f"Bearer {bearer_token}"},
@@ -168,11 +168,15 @@ async def list_authorized_tables(
                 if resp.status_code == 200:
                     data = resp.json()
                     for row in data:
+                        row["domain"] = row.get("domain") or str(row.get("schema_name") or "").title()
+                        row["steward_email"] = row.get("steward_email")
                         row["is_pinned"] = row.get("full_name", "") in pinned
                     return data
         except Exception as exc:
             logger.debug("dd-api unreachable (%s), using local Unity Catalog cache.", exc)
 
+    if dictionary_api_required():
+        return None
     return _query_local_uc_tables(effective_groups, pinned_ids=pinned)
 
 
@@ -188,7 +192,7 @@ async def search_tables(
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
         try:
-            async with httpx.AsyncClient(timeout=3.5) as client:
+            async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
                     f"{dd_api}/api/v1/search",
                     params={"q": query},
@@ -203,19 +207,23 @@ async def search_tables(
                             parts = fn.split(".")
                             seen[fn] = {
                                 "full_name": fn,
-                                "catalog_name": r.get("catalog_name") or (parts[0] if len(parts) == 3 else "main"),
+                                "catalog_name": r.get("catalog_name") or (parts[0] if len(parts) == 3 else "research_org"),
                                 "schema_name": r.get("schema_name") or (parts[1] if len(parts) == 3 else "default"),
                                 "table_name": r.get("table_name") or (parts[2] if len(parts) == 3 else fn),
                                 "table_description": r.get("description") or "",
                                 "table_type": r.get("match_type", "Table"),
                                 "dq_score": r.get("dq_score") or "",
-                                "dq_status": "PASS",
+                                "dq_status": r.get("dq_status"),
+                                "steward_email": r.get("steward_email"),
+                                "domain": r.get("domain") or (parts[1].title() if len(parts) == 3 else ""),
                                 "is_pinned": fn in pinned,
                             }
                     return list(seen.values())
         except Exception as exc:
             logger.debug("dd-api search unreachable (%s), using local Unity Catalog cache.", exc)
 
+    if dictionary_api_required():
+        return []
     return _query_local_uc_tables(effective_groups, pinned_ids=pinned, search_query=query)
 
 
@@ -239,7 +247,7 @@ async def get_table_detail(
 
     if dd_api and bearer_token and not is_simulating:
         try:
-            async with httpx.AsyncClient(timeout=3.5) as client:
+            async with httpx.AsyncClient(timeout=10.0) as client:
                 c_seg, s_seg, t_seg = (quote(p, safe="") for p in parts)
                 resp = await client.get(
                     f"{dd_api}/api/v1/tables/{c_seg}/{s_seg}/{t_seg}",
@@ -249,10 +257,11 @@ async def get_table_detail(
                     payload = resp.json()
                     return {
                         "full_name": payload["full_name"],
-                        "description": None,
-                        "steward_email": None,
-                        "domain": parts[1].title(),
-                        "dq_score": None,
+                        "description": payload.get("description"),
+                        "steward_email": payload.get("steward_email"),
+                        "domain": payload.get("domain") or parts[1].title(),
+                        "dq_score": payload.get("dq_score"),
+                        "dq_status": payload.get("dq_status"),
                         "columns": payload.get("columns", []),
                         "dd_app_link": dd_link,
                     }
@@ -261,12 +270,14 @@ async def get_table_detail(
         except Exception as exc:
             logger.debug("dd-api detail unreachable (%s), using local DuckDB.", exc)
 
+    if dictionary_api_required():
+        return None
     ph, params = _group_placeholders(effective_groups)
     conn = get_connection()
     with _DB_LOCK:
         row = conn.execute(
             f"""
-            SELECT t.full_name, t.table_description, t.steward_email, t.domain, t.dq_score
+            SELECT t.full_name, t.table_description, t.steward_email, t.domain, t.dq_score, t.dq_status
             FROM user_data.demo_uc_tables t
             JOIN user_data.demo_uc_permissions p ON t.full_name = p.table_full_name
             WHERE t.full_name = ?
@@ -293,6 +304,7 @@ async def get_table_detail(
         "steward_email": row[2],
         "domain": row[3],
         "dq_score": row[4],
+        "dq_status": row[5],
         "columns": [
             {"column_name": c[0], "data_type": c[1], "description": c[2]}
             for c in cols

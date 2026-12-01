@@ -95,6 +95,8 @@ app:
   userDataPath: /data/portal_user_data.duckdb
   ddAppUrl: /dictionary
   ddApiUrl: http://dd-api-service:8080
+  ddApiRequired: false
+  demoPersonasConfigMap: ""
   # Explicit CORS origins; falls back to https://<ingress.host> if empty
   allowedOrigins:
     - https://datadictionary.internal
@@ -144,6 +146,7 @@ companion:
   ddApiServiceName: dd-api-service
   ddApiServicePort: 8080
   ddApiAppLabel: dd-api
+  ddApiPodSelector: {}
 
 ingress:
   enabled: true
