@@ -8,7 +8,7 @@ import time
 from threading import Lock
 from urllib.parse import urlencode
 
-from src.config import get_dd_app_url, is_mock_auth_enabled
+from src.config import get_dd_app_url, is_mock_auth_enabled, platform_auth_enabled
 
 HANDOFF_PATH = "/api/v1/auth/demo-handoff"
 SESSION_PREFIX = "demo-session-"
@@ -33,8 +33,14 @@ def get_handoff_secret() -> str:
     return secret if len(secret) >= 32 and secret.isascii() else ""
 
 
+def dictionary_handoff_url(*, is_simulating: bool = False) -> str | None:
+    if platform_auth_enabled():
+        return f"{get_dd_app_url()}/api/v1/auth/login"
+    return HANDOFF_PATH if get_handoff_secret() and not is_simulating else None
+
+
 def dictionary_table_link(table: str, *, is_simulating: bool = False) -> str:
-    target = HANDOFF_PATH if get_handoff_secret() and not is_simulating else f"{get_dd_app_url()}/"
+    target = dictionary_handoff_url(is_simulating=is_simulating) or f"{get_dd_app_url()}/"
     return f"{target}?{urlencode({'table': table})}"
 
 

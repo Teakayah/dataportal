@@ -65,6 +65,18 @@ def get_api_audience() -> str:
     return os.getenv("API_AUDIENCE", "").strip() or get_client_id()
 
 
+def platform_auth_enabled() -> bool:
+    return not is_mock_auth_enabled() and os.getenv("PLATFORM_AUTH_ENABLED", "").strip().lower() == "true"
+
+
+def get_platform_dictionary_scope() -> str:
+    return os.getenv("PLATFORM_AUTH_DICTIONARY_SCOPE", "").strip()
+
+
+def get_platform_api_scope() -> str:
+    return os.getenv("PLATFORM_AUTH_API_SCOPE", "Portal.Access").strip() or "Portal.Access"
+
+
 def get_redirect_uri() -> str:
     """Return the OAuth2 redirect URI from ``REDIRECT_URI``."""
     return os.getenv("REDIRECT_URI", "http://localhost:8000/api/v1/auth/callback").strip()
@@ -116,7 +128,11 @@ def get_dd_demo_personas_path() -> str:
 
 
 def dictionary_api_required() -> bool:
-    return bool(get_dd_demo_personas_path()) or os.getenv("DD_API_REQUIRED", "").strip().lower() == "true"
+    return (
+        bool(get_dd_demo_personas_path())
+        or os.getenv("DD_API_REQUIRED", "").strip().lower() == "true"
+        or platform_auth_enabled()
+    )
 
 
 def get_allowed_origins() -> list[str]:

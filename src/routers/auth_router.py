@@ -38,6 +38,9 @@ from src.models import MockLoginRequest, MockPersona, UserProfile
 from src.services import demo_handoff, session_store
 from src.services.dd_client import is_valid_table_segment
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from src.platform_auth import browser_auth
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
@@ -168,6 +171,9 @@ async def auth_config(
 @router.get("/login")
 async def login(request: Request, return_to: Optional[str] = Query(default=None)):
     """Initiate Entra ID OIDC Authorization Code + PKCE flow with signed state cookie."""
+    auth = browser_auth()
+    if auth is not None:
+        return await run_in_threadpool(auth.login, return_to)
     tenant_id = get_tenant_id()
     client_id = get_client_id()
     client_secret = get_client_secret()
@@ -246,6 +252,9 @@ async def auth_callback(
             detail="Missing OIDC authorization code or state.",
         )
 
+    auth = browser_auth()
+    if auth is not None:
+        return await run_in_threadpool(auth.callback, request, code, state)
     tenant_id = get_tenant_id()
     client_id = get_client_id()
     client_secret = get_client_secret()
@@ -436,6 +445,10 @@ async def mock_login(payload: MockLoginRequest, request: Request, response: Resp
 @router.post("/logout")
 async def logout(request: Request, response: Response):
     """Revoke server-side session, clear cookies, and return optional Entra RP-initiated logout URL."""
+    auth = browser_auth()
+    if auth is not None:
+        logout_url = await run_in_threadpool(auth.sign_out, request, response)
+        return {"status": "signed_out", "logout_url": logout_url}
     old_cookie = request.cookies.get("dd_portal_session", "")
     if old_cookie:
         session_store.revoke_session(old_cookie)

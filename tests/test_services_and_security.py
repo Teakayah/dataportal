@@ -30,6 +30,43 @@ from src.services import analytics, assistant, dd_client, demo_handoff, pbi_sync
 # ---------------------------------------------------------------------------
 
 
+def test_shared_browser_session_uses_delegated_dictionary_scope_and_sign_in_link(client, monkeypatch):
+    from src import platform_auth
+    from src.routers import portal
+
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("PLATFORM_AUTH_ENABLED", "true")
+    monkeypatch.setenv("DD_APP_URL", "https://dictionary.example.test")
+    scope = "api://dictionary-api/Dictionary.Access"
+    monkeypatch.setenv("PLATFORM_AUTH_DICTIONARY_SCOPE", scope)
+    record = {
+        "session_id": "portal-fixture", "oid": "alice", "email": "alice@example.test",
+        "name": "Alice", "roles": [], "groups": ["finance"],
+    }
+
+    def acquire(session_id, scopes, *, expected_oid):
+        assert (session_id, scopes, expected_oid) == ("portal-fixture", (scope,), "alice")
+        return {"access_token": "fixture-dictionary-token"}
+
+    browser = SimpleNamespace(
+        session_cookie="fixture-session", groups=AsyncMock(return_value=record["groups"]),
+        manager=SimpleNamespace(
+            get_session=lambda session: dict(record) if session == "portal-fixture" else None,
+            acquire_token_silent=acquire,
+        ),
+    )
+    monkeypatch.setattr(auth, "browser_auth", lambda: browser)
+    monkeypatch.setattr(platform_auth, "browser_auth", lambda: browser)
+    metadata = AsyncMock(return_value=[])
+    monkeypatch.setattr(portal, "list_authorized_tables", metadata)
+    assert client.get("/api/v1/portal/bootstrap").status_code == 401
+    client.cookies.set("fixture-session", "portal-fixture")
+    response = client.get("/api/v1/portal/bootstrap")
+    assert response.status_code == 200
+    assert response.json()["dd_handoff_url"] == "https://dictionary.example.test/api/v1/auth/login"
+    assert metadata.await_args.kwargs["bearer_token"] == "fixture-dictionary-token"
+
+
 def test_mock_auth_strictly_disabled_in_production(client, monkeypatch):
     """Mock auth endpoints and ``mock-*`` tokens must be rejected when ENVIRONMENT=production."""
     monkeypatch.setenv("ENVIRONMENT", "production")

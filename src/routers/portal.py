@@ -35,8 +35,9 @@ from src.models import (
     UnifiedSearchResponse,
     WorkspaceOut,
 )
+from src.platform_auth import dictionary_access_token
 from src.services.analytics import record_event
-from src.services.demo_handoff import HANDOFF_PATH, get_handoff_secret
+from src.services.demo_handoff import dictionary_handoff_url
 from src.services.assistant import answer_where_to_find
 from src.services.dd_client import (
     get_table_detail,
@@ -71,7 +72,7 @@ async def _ensure_asset_accessible(
         detail = await get_table_detail(
             asset_id,
             user.effective_groups,
-            bearer_token=user.raw_token,
+            bearer_token=await dictionary_access_token(user),
             is_simulating=user.is_simulating,
         )
         if not detail:
@@ -109,7 +110,7 @@ async def bootstrap(
     )
     tables = await list_authorized_tables(
         groups,
-        bearer_token=user.raw_token,
+        bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
         pinned_ids=pinned_tbl,
     )
@@ -126,7 +127,7 @@ async def bootstrap(
     return BootstrapResponse(
         user=user.to_profile(),
         dd_app_url=get_dd_app_url(),
-        dd_handoff_url=HANDOFF_PATH if get_handoff_secret() and not user.is_simulating else None,
+        dd_handoff_url=dictionary_handoff_url(is_simulating=user.is_simulating),
         workspaces=workspaces,
         dashboards=dashboards,
         tables=tables or [],
@@ -232,7 +233,7 @@ async def unified_search(
     matched_tables = await search_tables(
         q,
         groups,
-        bearer_token=user.raw_token,
+        bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
         pinned_ids=pinned_tbl,
     )
@@ -281,7 +282,7 @@ async def inspect_table(
     detail = await get_table_detail(
         full_name,
         user.effective_groups,
-        bearer_token=user.raw_token,
+        bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
     )
     if not detail:
@@ -303,7 +304,7 @@ async def guided_assistant(
         question=payload.question,
         effective_groups=user.effective_groups,
         domain=payload.domain,
-        bearer_token=user.raw_token,
+        bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
     )
     if not user.is_simulating:

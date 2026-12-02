@@ -144,6 +144,9 @@ def build_env_map(cfg: dict[str, Any]) -> dict[str, str]:
         "CLIENT_ID": _clean_str(auth.get("client_id", "")),
         "CLIENT_SECRET": _clean_str(auth.get("client_secret", "")),
         "API_AUDIENCE": _clean_str(auth.get("api_audience", "")),
+        "PLATFORM_AUTH_ENABLED": _bool_str(auth.get("platform_auth_enabled", False)),
+        "PLATFORM_AUTH_DICTIONARY_SCOPE": _clean_str(auth.get("platform_dictionary_scope", "")),
+        "PLATFORM_AUTH_API_SCOPE": _clean_str(auth.get("platform_api_scope", "Portal.Access")),
         "REDIRECT_URI": _clean_str(auth.get("redirect_uri", "http://localhost:8000/api/v1/auth/callback")),
         "ADMIN_GROUPS": _csv_str(auth.get("admin_groups", ["admin_group", "mock_admin_group"])),
         "EDITOR_GROUPS": _csv_str(
@@ -270,6 +273,9 @@ def render_k8s_manifests(
                 for k, v in (
                     ("ENVIRONMENT", env_map["ENVIRONMENT"]),
                     ("ENABLE_MOCK_AUTH", env_map["ENABLE_MOCK_AUTH"]),
+                    ("PLATFORM_AUTH_ENABLED", env_map["PLATFORM_AUTH_ENABLED"]),
+                    ("PLATFORM_AUTH_DICTIONARY_SCOPE", env_map["PLATFORM_AUTH_DICTIONARY_SCOPE"]),
+                    ("PLATFORM_AUTH_API_SCOPE", env_map["PLATFORM_AUTH_API_SCOPE"]),
                     ("DEMO_DATA", env_map["DEMO_DATA"]),
                     ("DUCKDB_CATALOG_PATH", env_map["DUCKDB_CATALOG_PATH"]),
                     ("USER_DATA_PATH", env_map["USER_DATA_PATH"]),

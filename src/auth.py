@@ -20,10 +20,12 @@ from src.config import (
     get_client_secret,
     get_dd_demo_personas_path,
     get_editor_groups,
+    get_platform_api_scope,
     get_tenant_id,
     is_mock_auth_enabled,
 )
 from src.models import MockPersona, UserProfile
+from src.platform_auth import browser_auth, browser_session
 from src.services import demo_handoff, session_store
 
 logger = logging.getLogger(__name__)
@@ -155,6 +157,7 @@ class AuthenticatedUser:
     roles: list[str] = field(default_factory=list)
     simulated_groups: Optional[list[str]] = None
     raw_token: Optional[str] = None
+    browser_session_id: Optional[str] = field(default=None, repr=False)
 
     @property
     def is_admin(self) -> bool:
@@ -472,6 +475,11 @@ async def validate_token(
     tid_claim = claims.get("tid")
     if tid_claim is not None and str(tid_claim).strip() != tenant_id:
         raise ValueError("Entra ID token tenant mismatch")
+    if browser_auth() is not None and expected_nonce is None:
+        scopes = set(str(claims.get("scp") or "").split())
+        required_scope = get_platform_api_scope()
+        if tid_claim != tenant_id or not claims.get("oid") or required_scope not in scopes:
+            raise ValueError("Valid delegated Portal access token required")
 
     if expected_nonce is not None:
         token_nonce = claims.get("nonce")
@@ -514,6 +522,9 @@ async def try_get_optional_user(
     token: Optional[str] = None
     if authorization and authorization.startswith("Bearer "):
         token = authorization[7:].strip()
+    elif browser_auth() is not None:
+        record = await browser_session(request)
+        return _browser_user(record) if record else None
     elif request.cookies.get("dd_portal_session"):
         token = request.cookies.get("dd_portal_session")
     if not token:
@@ -522,6 +533,15 @@ async def try_get_optional_user(
         return await validate_token(token)
     except (ValueError, HTTPException):
         return None
+
+
+def _browser_user(record: dict) -> AuthenticatedUser:
+    groups = list(record["groups"])
+    return AuthenticatedUser(
+        oid=record["oid"], email=record["email"], name=record["name"],
+        department=_infer_department(groups), groups=groups, roles=list(record["roles"]),
+        browser_session_id=record["session_id"],
+    )
 
 
 async def get_current_user(
@@ -541,6 +561,15 @@ async def get_current_user(
         HTTPException: 401 if missing/invalid token; 403 if CSRF fails or a non-admin
             sends ``X-Simulate-Groups``.
     """
+    if not (authorization and authorization.startswith("Bearer ")) and browser_auth() is not None:
+        record = await browser_session(request, require_csrf=True)
+        if not record:
+            raise HTTPException(401, "Authentication required")
+        user = _browser_user(record)
+        if x_simulate_groups is not None:
+            raise HTTPException(403, "Group simulation is unavailable for Entra browser sessions.")
+        return user
+
     token: Optional[str] = None
     used_cookie = False
     if authorization and authorization.startswith("Bearer "):

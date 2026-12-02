@@ -12,7 +12,7 @@ COPY scripts ./scripts
 RUN node scripts/build_frontend.mjs
 
 # Stage 2: Production Python runtime (runtime dependencies only; no test/browser packages)
-FROM ${PYTHON_IMAGE}
+FROM ${PYTHON_IMAGE} AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -40,3 +40,12 @@ EXPOSE 8000
 # Single worker is required because embedded DuckDB (USER_DATA_PATH) acquires an
 # exclusive OS file lock per process on startup.
 CMD ["sh", "-c", "exec uvicorn src.main:app --host 0.0.0.0 --port \"${PORT:-8000}\" --workers 1"]
+
+# Build with --target platform-auth --build-context platform_common=../data-platform-common.
+FROM runtime AS platform-auth
+USER root
+COPY --from=platform_common /packages/platform-core /tmp/platform-core
+RUN pip install --no-cache-dir /tmp/platform-core && rm -rf /tmp/platform-core
+USER 10001:10001
+
+FROM runtime AS default

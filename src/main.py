@@ -80,6 +80,9 @@ class SecurityHeadersMiddleware:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize and seed the DuckDB connection during FastAPI startup."""
+    from src.platform_auth import browser_auth
+
+    browser_auth()
     get_connection()
     yield
 
