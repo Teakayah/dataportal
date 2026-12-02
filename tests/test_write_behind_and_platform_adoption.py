@@ -397,3 +397,38 @@ def test_async_idempotency_conflict_cas_and_cleanup(client: TestClient, monkeypa
             )
         )
     assert exc_cas.value.status_code == 409
+
+
+def test_list_admin_audit_reloads_stale_ro_snapshot_on_snapshot_out_of_date(client: TestClient):
+    """A replica holding a generation-0 RO snapshot catches SnapshotOutOfDate on audit reads and swaps cleanly."""
+    from platform_core.admin import AuditEvent
+    from src.services.admin_audit import list_admin_audit
+
+    rt = get_runtime()
+    stale_ro = ReadOnlyDuckDBManager(rt.snapshot_path)
+    orig_ro = rt.ro_db
+    rt.audit_store.record_event(
+        AuditEvent(
+            event_id="aud-stale-1",
+            correlation_id="cid-stale-1",
+            service="data-portal",
+            environment="development",
+            actor_email="admin@research-org.ca",
+            actor_role="admin",
+            action="pbi_sync",
+            resource="powerbi",
+            outcome="success",
+        )
+    )
+    sync_worker_run_once()
+
+    # Point runtime RO manager at stale generation-0 handle; list_admin_audit must swap & return event
+    rt.ro_db = stale_ro
+    rt.audit_store.db_manager = stale_ro
+    try:
+        events = list_admin_audit(correlation_id="cid-stale-1")
+        assert any(e["event_id"] == "aud-stale-1" for e in events)
+    finally:
+        stale_ro.close()
+        rt.ro_db = orig_ro
+        rt.audit_store.db_manager = orig_ro

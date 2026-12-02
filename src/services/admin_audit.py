@@ -4,6 +4,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Optional
 
+from fastapi import HTTPException, status
 from platform_core.admin import (
     AuditEvent,
     IdempotencyGuard,
@@ -12,6 +13,7 @@ from platform_core.admin import (
     sanitize_audit_details,
     validate_target_environment,
 )
+from platform_core.outbox import SnapshotOutOfDate
 
 from src.config import get_environment
 from src.db import get_runtime
@@ -71,11 +73,24 @@ def list_admin_audit(
     """Query merged admin audit events (RO DuckDB + Redis overlay), newest first."""
     rt = get_runtime()
     # AdminAuditStore matches exact actor_email; preserve substring match when actor filter is partial
-    events = rt.audit_store.list_events(
-        correlation_id=correlation_id.strip() if correlation_id else None,
-        action=action.strip() if action else None,
-        limit=200 if actor else limit,
-    )
+    events = None
+    for attempt in range(2):
+        try:
+            events = rt.audit_store.list_events(
+                correlation_id=correlation_id.strip() if correlation_id else None,
+                action=action.strip() if action else None,
+                limit=200 if actor else limit,
+            )
+            break
+        except SnapshotOutOfDate:
+            if attempt == 0 and rt.snapshot_path.exists():
+                rt.ro_db.swap_snapshot(rt.snapshot_path)
+                continue
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Snapshot reload required; please retry.",
+            ) from None
+    assert events is not None
     if actor:
         needle = actor.strip().lower()
         events = [e for e in events if needle in e.actor_email.lower()]
