@@ -144,52 +144,6 @@ async def execute_idempotent_async(
     return response
 
 
-def get_idempotent_response(
-    idempotency_key: str,
-    actor_oid: str,
-    action: str,
-    request_hash: str,
-) -> Optional[tuple[int, Any]]:
-    """Return ``(status_code, body)`` if ``(key, actor_oid, action)`` was already recorded."""
-    rt = get_runtime()
-    # We keep request_hash compatibility by checking IdempotencyGuard key directly
-    raw = rt.redis.get(rt.idempotency._redis_key(actor_oid, action, idempotency_key))
-    if not raw:
-        return None
-    import json
-
-    record = json.loads(raw)
-    if record.get("payload_hash") != request_hash:
-        raise ValueError("Idempotency-Key already used with a different request payload.")
-    return int(record.get("status_code", 200)), record.get("body")
-
-
-def save_idempotent_response(
-    idempotency_key: str,
-    actor_oid: str,
-    action: str,
-    request_hash: str,
-    status_code: int,
-    response_body: Any,
-) -> None:
-    """Persist an idempotent admin response in Redis."""
-    import json
-    from platform_core.outbox import utc_now_iso
-
-    rt = get_runtime()
-    entry = {
-        "payload_hash": request_hash,
-        "status_code": int(status_code),
-        "body": response_body,
-        "recorded_at": utc_now_iso(),
-    }
-    rt.redis.set(
-        rt.idempotency._redis_key(actor_oid, action, idempotency_key),
-        json.dumps(entry, default=str),
-        ex=rt.idempotency.ttl_seconds,
-    )
-
-
 __all__ = [
     "AuditEvent",
     "IdempotencyGuard",
@@ -197,13 +151,11 @@ __all__ = [
     "ServiceStatus",
     "execute_idempotent",
     "execute_idempotent_async",
-    "get_idempotent_response",
     "hash_request_payload",
     "list_admin_audit",
     "normalize_correlation_id",
     "record_admin_audit",
     "require_target_environment",
     "sanitize_audit_details",
-    "save_idempotent_response",
     "validate_target_environment",
 ]

@@ -137,7 +137,13 @@ def test_mock_login_cookie_auth_and_logout(client):
     assert me.status_code == 200
     assert me.json()["email"] == "finance.user@research-org.ca"
 
-    logout = client.post("/api/v1/auth/logout")
+    # Missing or mismatched CSRF header rejects logout with 403
+    bad_logout = client.post("/api/v1/auth/logout")
+    assert bad_logout.status_code == 403
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+    csrf_val = client.cookies.get("dd_csrf_token")
+    logout = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf_val})
     assert logout.status_code == 200
     assert client.get("/api/v1/auth/me").status_code == 401
 

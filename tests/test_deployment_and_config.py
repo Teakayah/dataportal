@@ -310,6 +310,9 @@ def test_helm_chart_platform_app_wrapper_and_schema_validation():
         assert helper in platform_tpl, f"Missing {helper} include in platform.yaml"
     assert "allowedIngressComponents" in platform_tpl
     assert '"denyIngress" true' in platform_tpl
+    assert "extraIngressPaths" in platform_tpl
+    assert '"/api"' in platform_tpl
+    assert '"targetPort" .Values.api.port' in platform_tpl
 
     schema = json.loads((chart_dir / "values.schema.json").read_text(encoding="utf-8"))
     base_values = yaml.safe_load(chart_values_raw)

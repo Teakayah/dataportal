@@ -163,10 +163,28 @@ def get_active_user() -> Optional[AuthenticatedUser]:
 
 
 def sign_out_current_user() -> None:
-    """Clear current user & simulation state from Streamlit session."""
+    """Clear current user & simulation state and revoke any active ``BrowserAuth`` Redis session."""
+    b_auth = browser_auth()
+    if b_auth is not None:
+        sid = ""
+        try:
+            cookies = getattr(st.context, "cookies", {}) or {}
+            sid = str(cookies.get(b_auth.session_cookie, "") or "")
+        except Exception:
+            sid = ""
+        if not sid:
+            entra_dict = st.session_state.get("portal_entra_user")
+            if isinstance(entra_dict, dict):
+                sid = str(entra_dict.get("session_id") or "")
+        if sid:
+            try:
+                b_auth.manager.delete_session(sid)
+            except Exception:
+                pass
     st.session_state["portal_user_persona"] = None
     st.session_state["portal_entra_user"] = None
     st.session_state["portal_simulated_groups"] = None
+    st.session_state["portal_sim_select"] = "none"
     st.session_state["portal_tab"] = DEFAULT_TAB
 
 

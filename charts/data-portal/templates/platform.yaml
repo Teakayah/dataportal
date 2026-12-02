@@ -1,10 +1,13 @@
 {{- $app := index .Subcharts "platform-app" -}}
+{{- $fullname := include "platform-app.fullname" $app -}}
+{{- $apiExtraPaths := list (dict "path" "/api" "pathType" "Prefix" "backend" (dict "service" (dict "name" (printf "%s-api" $fullname) "port" (dict "number" (int .Values.api.port))))) -}}
 {{- $ui := merge (dict "component" "app" "port" 8501 "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health" "command" (list "streamlit" "run" "app.py" "--server.port=8501" "--server.address=0.0.0.0" "--server.headless=true")) $app -}}
+{{- $uiIngress := merge (dict "extraIngressPaths" $apiExtraPaths) $ui -}}
 {{ include "platform-app.deployment" $ui }}
 ---
 {{ include "platform-app.service" $ui }}
 ---
-{{ include "platform-app.ingress" $ui }}
+{{ include "platform-app.ingress" $uiIngress }}
 ---
 {{ include "platform-app.networkpolicy" $app }}
 ---
@@ -16,14 +19,13 @@
 ---
 {{ include "platform-app.serviceaccount" $app }}
 ---
-{{- $apiCtx := merge (dict "component" "api" "port" .Values.api.port "livenessPath" "/health/live" "readinessPath" "/health/ready" "allowedIngressComponents" (list "app") "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%v" .Values.api.port))) $app -}}
+{{- $apiSvcValues := merge (dict "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.api.port "targetPort" .Values.api.port)) $app.Values -}}
+{{- $apiCtx := merge (dict "component" "api" "port" .Values.api.port "livenessPath" "/health/live" "readinessPath" "/health/ready" "allowedIngressComponents" (list "app") "Values" $apiSvcValues "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%v" .Values.api.port))) $app -}}
 {{ include "platform-app.deployment" $apiCtx }}
 ---
 {{ include "platform-app.networkpolicy" $apiCtx }}
 ---
-{{- $apiSvcValues := merge (dict "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.api.port "targetPort" .Values.api.port)) $app.Values -}}
-{{- $apiSvcCtx := merge (dict "component" "api" "Values" $apiSvcValues) $app -}}
-{{ include "platform-app.service" $apiSvcCtx }}
+{{ include "platform-app.service" $apiCtx }}
 ---
 {{- $apiHpaValues := merge (dict "hpa" .Values.api.hpa) $app.Values -}}
 {{- $apiHpaCtx := merge (dict "component" "api" "Values" $apiHpaValues) $app -}}

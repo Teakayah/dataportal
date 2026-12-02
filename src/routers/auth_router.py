@@ -1,6 +1,7 @@
 """Authentication routes using ``platform_core.auth.RedisMSALSessionManager`` & ``BrowserAuth``."""
 from __future__ import annotations
 
+import hmac
 import logging
 import secrets
 from typing import Optional
@@ -308,6 +309,13 @@ async def logout(request: Request, response: Response):
 
     old_cookie = request.cookies.get("dd_portal_session", "")
     if old_cookie:
+        csrf_cookie = request.cookies.get("dd_csrf_token", "")
+        csrf_header = request.headers.get("X-CSRF-Token", "")
+        if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing or invalid CSRF token.",
+            )
         rec = session_store.get_session(old_cookie)
         if rec and isinstance(rec.get("raw_token"), str) and not rec["raw_token"].startswith("mock-"):
             mgr = _msal_session_manager()

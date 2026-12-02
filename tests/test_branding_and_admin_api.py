@@ -361,11 +361,12 @@ def test_oidc_return_to_open_redirect_guard_session_isolation_and_logout(client,
     assert sid.startswith("sid-")
     assert "eyJ" not in sid
 
-    # RP-initiated logout returns Entra logout_url and revokes sid
+    # RP-initiated logout requires CSRF header and returns Entra logout_url + revokes sid
     client.cookies.set("dd_portal_session", sid)
     csrf = next(c.value for c in cb.cookies.jar if c.name == "dd_csrf_token")
     client.cookies.set("dd_csrf_token", csrf)
-    logout = client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/logout").status_code == 403
+    logout = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
     assert logout.status_code == 200
     assert logout.json()["logout_url"].startswith(
         "https://login.microsoftonline.com/tenant-sso/oauth2/v2.0/logout?"
