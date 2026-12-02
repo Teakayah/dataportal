@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from src.db import get_connection
+from src.db import read_table_merged
 
 
 def test_non_admin_blocked_from_admin_endpoints(client):
@@ -167,15 +167,12 @@ def test_pbi_sync_and_databricks_utilization_sync(client):
     assert sync_data["status"] == "pending"
     assert sync_data["pending_queue_depth"] >= 1
 
-    # Confirm row persisted in user_data.pending_sync
-    conn = get_connection()
-    row = conn.execute(
-        "SELECT entity_type, status FROM user_data.pending_sync WHERE sync_id = ?",
-        [sync_data["sync_id"]],
-    ).fetchone()
-    assert row is not None
-    assert row[0] == "portal_utilization_snapshot"
-    assert row[1] == "pending"
+    # Confirm row persisted in Redis write-behind overlay + stream:pending_sync
+    rows = read_table_merged("portal_utilization_snapshots")
+    match = next((r for r in rows if r["sync_id"] == sync_data["sync_id"]), None)
+    assert match is not None
+    assert match["entity_type"] == "portal_utilization_snapshot"
+    assert match["status"] == "pending"
 
     csv_resp = client.get("/api/v1/admin/analytics/export.csv", headers=admin_headers)
     assert csv_resp.status_code == 200

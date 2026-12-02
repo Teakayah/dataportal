@@ -1,6 +1,7 @@
 """Scoped Admin management, status, audit, branding, and utilization analytics endpoints."""
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any, Optional
 
@@ -41,12 +42,12 @@ from src.models import (
     WorkspaceUpsert,
 )
 from src.services.admin_audit import (
-    get_idempotent_response,
-    hash_request_payload,
+    execute_idempotent,
+    execute_idempotent_async,
     list_admin_audit,
     normalize_correlation_id,
     record_admin_audit,
-    save_idempotent_response,
+    validate_target_environment,
 )
 from src.services.analytics import (
     enqueue_databricks_utilization_sync,
@@ -96,9 +97,10 @@ def _check_target_environment(
     target_env = request.headers.get("x-target-environment")
     if target_env is None:
         return
-    normalized = target_env.strip().lower()
     active_env = get_environment()
-    if normalized != active_env:
+    try:
+        validate_target_environment(target_env, expected_env=active_env, required=False)
+    except HTTPException:
         record_admin_audit(
             correlation_id=_correlation_id(request),
             actor_email=actor.email,
@@ -108,58 +110,87 @@ def _check_target_environment(
             outcome="rejected_environment_mismatch",
             details={"target_environment": target_env, "active_environment": active_env},
         )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Target environment '{target_env}' does not match active environment '{active_env}'.",
-        )
+        raise
 
 
-def _check_idempotency(
-    request: Request,
-    actor: AuthenticatedUser,
-    action: str,
-    payload_for_hash: Any,
-) -> Optional[tuple[str, str, JSONResponse | None]]:
-    raw_key = request.headers.get("idempotency-key")
-    if not raw_key or not raw_key.strip():
-        return None
-    key = raw_key.strip()[:128]
-    req_hash = hash_request_payload(payload_for_hash)
-    try:
-        cached = get_idempotent_response(key, actor.oid, action, req_hash)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    if cached is not None:
-        status_code, body = cached
-        return key, req_hash, JSONResponse(status_code=status_code, content=body)
-    return key, req_hash, None
-
-
-def _finalize_mutation(
+def _run_idempotent_mutation(
     *,
     request: Request,
     actor: AuthenticatedUser,
     action: str,
-    resource: str,
-    result: Any,
+    payload_for_hash: Any,
+    fn,
+    resource_fn,
     status_code: int = 200,
-    idem_ctx: Optional[tuple[str, str, JSONResponse | None]] = None,
-    details: Optional[dict[str, Any]] = None,
-) -> Any:
+    details_fn=None,
+) -> JSONResponse:
+    """Run a synchronous admin mutation under atomic ``IdempotencyGuard.execute`` reservation."""
     cid = _correlation_id(request)
-    record_admin_audit(
-        correlation_id=cid,
-        actor_email=actor.email,
-        actor_role=actor.primary_admin_role,
+    raw_key = request.headers.get("idempotency-key")
+
+    def _operation() -> tuple[int, Any]:
+        result = fn()
+        resource = resource_fn(result) if callable(resource_fn) else str(resource_fn)
+        details = details_fn(result) if callable(details_fn) else {}
+        record_admin_audit(
+            correlation_id=cid,
+            actor_email=actor.email,
+            actor_role=actor.primary_admin_role,
+            action=action,
+            resource=resource,
+            outcome="success",
+            details=details,
+        )
+        return status_code, jsonable_encoder(result)
+
+    outcome = execute_idempotent(
+        _operation,
+        idempotency_key=raw_key,
+        actor_oid=actor.oid,
         action=action,
-        resource=resource,
-        outcome="success",
-        details=details or {},
+        payload=payload_for_hash,
     )
-    if idem_ctx is not None:
-        key, req_hash, _ = idem_ctx
-        save_idempotent_response(key, actor.oid, action, req_hash, status_code, jsonable_encoder(result))
-    return result
+    return JSONResponse(status_code=outcome["status_code"], content=outcome["body"])
+
+
+async def _run_idempotent_mutation_async(
+    *,
+    request: Request,
+    actor: AuthenticatedUser,
+    action: str,
+    payload_for_hash: Any,
+    coro_fn,
+    resource_fn,
+    status_code: int = 200,
+    details_fn=None,
+) -> JSONResponse:
+    """Run an async admin mutation under atomic ``IdempotencyGuard`` NX reservation + CAS."""
+    cid = _correlation_id(request)
+    raw_key = request.headers.get("idempotency-key")
+
+    async def _operation() -> tuple[int, Any]:
+        result = await coro_fn()
+        resource = resource_fn(result) if callable(resource_fn) else str(resource_fn)
+        details = details_fn(result) if callable(details_fn) else {}
+        record_admin_audit(
+            correlation_id=cid,
+            actor_email=actor.email,
+            actor_role=actor.primary_admin_role,
+            action=action,
+            resource=resource,
+            outcome="success",
+            details=details,
+        )
+        return status_code, jsonable_encoder(result)
+
+    outcome = await execute_idempotent_async(
+        _operation,
+        idempotency_key=raw_key,
+        actor_oid=actor.oid,
+        action=action,
+        payload=payload_for_hash,
+    )
+    return JSONResponse(status_code=outcome["status_code"], content=outcome["body"])
 
 
 @router.get("/status", response_model=AdminStatusResponse)
@@ -257,18 +288,14 @@ async def sync_utilization_to_databricks(
     action = "sync_utilization"
     resource = "pending_sync:portal_utilization_snapshot"
     _check_target_environment(request, actor, action, resource)
-    idem = _check_idempotency(request, actor, action, {})
-    if idem and idem[2] is not None:
-        return idem[2]
-    res = enqueue_databricks_utilization_sync(actor.email)
-    return _finalize_mutation(
+    return _run_idempotent_mutation(
         request=request,
         actor=actor,
         action=action,
-        resource=resource,
-        result=res,
-        idem_ctx=idem,
-        details={"sync_id": res.get("sync_id"), "queue_depth": res.get("pending_queue_depth")},
+        payload_for_hash={},
+        fn=lambda: enqueue_databricks_utilization_sync(actor.email),
+        resource_fn=resource,
+        details_fn=lambda res: {"sync_id": res.get("sync_id"), "queue_depth": res.get("pending_queue_depth")},
     )
 
 
@@ -281,18 +308,14 @@ async def trigger_pbi_sync(
     action = "pbi_sync"
     resource = "catalog:powerbi"
     _check_target_environment(request, actor, action, resource)
-    idem = _check_idempotency(request, actor, action, {})
-    if idem and idem[2] is not None:
-        return idem[2]
-    res = await run_powerbi_sync(actor.email)
-    return _finalize_mutation(
+    return await _run_idempotent_mutation_async(
         request=request,
         actor=actor,
         action=action,
-        resource=resource,
-        result=res,
-        idem_ctx=idem,
-        details={
+        payload_for_hash={},
+        coro_fn=lambda: run_powerbi_sync(actor.email),
+        resource_fn=resource,
+        details_fn=lambda res: {
             "sync_mode": res.get("sync_mode"),
             "workspaces_checked": res.get("workspaces_checked"),
             "dashboards_updated": res.get("dashboards_updated"),
@@ -309,19 +332,16 @@ async def create_workspace(
     """Create a new curated Power BI workspace and assign its initial RBAC groups."""
     action = "workspace_create"
     _check_target_environment(request, admin, action, "workspace:new")
-    idem = _check_idempotency(request, admin, action, payload.model_dump())
-    if idem and idem[2] is not None:
-        return idem[2]
-    created = upsert_workspace(payload.model_dump())
-    return _finalize_mutation(
+    raw_payload = payload.model_dump()
+    return _run_idempotent_mutation(
         request=request,
         actor=admin,
         action=action,
-        resource=f"workspace:{created.get('workspace_id')}",
-        result=created,
+        payload_for_hash=raw_payload,
+        fn=lambda: upsert_workspace(raw_payload),
+        resource_fn=lambda created: f"workspace:{created.get('workspace_id')}",
         status_code=status.HTTP_201_CREATED,
-        idem_ctx=idem,
-        details={"name": created.get("name")},
+        details_fn=lambda created: {"name": created.get("name")},
     )
 
 
@@ -338,18 +358,14 @@ async def update_workspace(
     _check_target_environment(request, admin, action, resource)
     data = payload.model_dump()
     data["workspace_id"] = workspace_id
-    idem = _check_idempotency(request, admin, action, data)
-    if idem and idem[2] is not None:
-        return idem[2]
-    updated = upsert_workspace(data)
-    return _finalize_mutation(
+    return _run_idempotent_mutation(
         request=request,
         actor=admin,
         action=action,
-        resource=resource,
-        result=updated,
-        idem_ctx=idem,
-        details={"name": updated.get("name")},
+        payload_for_hash=data,
+        fn=lambda: upsert_workspace(data),
+        resource_fn=resource,
+        details_fn=lambda updated: {"name": updated.get("name")},
     )
 
 
@@ -363,11 +379,20 @@ async def remove_workspace(
     action = "workspace_delete"
     resource = f"workspace:{workspace_id}"
     _check_target_environment(request, admin, action, resource)
-    deleted = delete_workspace(workspace_id)
-    if not deleted:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
-    res = {"status": "deleted", "workspace_id": workspace_id}
-    return _finalize_mutation(request=request, actor=admin, action=action, resource=resource, result=res)
+
+    def _delete() -> dict[str, Any]:
+        if not delete_workspace(workspace_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
+        return {"status": "deleted", "workspace_id": workspace_id}
+
+    return _run_idempotent_mutation(
+        request=request,
+        actor=admin,
+        action=action,
+        payload_for_hash={"workspace_id": workspace_id},
+        fn=_delete,
+        resource_fn=resource,
+    )
 
 
 @router.post("/dashboards", response_model=DashboardOut, status_code=status.HTTP_201_CREATED)
@@ -379,22 +404,23 @@ async def create_dashboard(
     """Create a new curated dashboard/report under an existing workspace."""
     action = "dashboard_create"
     _check_target_environment(request, admin, action, "dashboard:new")
-    idem = _check_idempotency(request, admin, action, payload.model_dump())
-    if idem and idem[2] is not None:
-        return idem[2]
-    try:
-        created = upsert_dashboard(payload.model_dump())
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    return _finalize_mutation(
+    raw_payload = payload.model_dump()
+
+    def _create() -> dict[str, Any]:
+        try:
+            return upsert_dashboard(raw_payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return _run_idempotent_mutation(
         request=request,
         actor=admin,
         action=action,
-        resource=f"dashboard:{created.get('dashboard_id')}",
-        result=created,
+        payload_for_hash=raw_payload,
+        fn=_create,
+        resource_fn=lambda created: f"dashboard:{created.get('dashboard_id')}",
         status_code=status.HTTP_201_CREATED,
-        idem_ctx=idem,
-        details={"name": created.get("name")},
+        details_fn=lambda created: {"name": created.get("name")},
     )
 
 
@@ -411,21 +437,21 @@ async def update_dashboard(
     _check_target_environment(request, admin, action, resource)
     data = payload.model_dump()
     data["dashboard_id"] = dashboard_id
-    idem = _check_idempotency(request, admin, action, data)
-    if idem and idem[2] is not None:
-        return idem[2]
-    try:
-        updated = upsert_dashboard(data)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    return _finalize_mutation(
+
+    def _update() -> dict[str, Any]:
+        try:
+            return upsert_dashboard(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return _run_idempotent_mutation(
         request=request,
         actor=admin,
         action=action,
-        resource=resource,
-        result=updated,
-        idem_ctx=idem,
-        details={"name": updated.get("name")},
+        payload_for_hash=data,
+        fn=_update,
+        resource_fn=resource,
+        details_fn=lambda updated: {"name": updated.get("name")},
     )
 
 
@@ -439,11 +465,20 @@ async def remove_dashboard(
     action = "dashboard_delete"
     resource = f"dashboard:{dashboard_id}"
     _check_target_environment(request, admin, action, resource)
-    deleted = delete_dashboard(dashboard_id)
-    if not deleted:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dashboard not found.")
-    res = {"status": "deleted", "dashboard_id": dashboard_id}
-    return _finalize_mutation(request=request, actor=admin, action=action, resource=resource, result=res)
+
+    def _delete() -> dict[str, Any]:
+        if not delete_dashboard(dashboard_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dashboard not found.")
+        return {"status": "deleted", "dashboard_id": dashboard_id}
+
+    return _run_idempotent_mutation(
+        request=request,
+        actor=admin,
+        action=action,
+        payload_for_hash={"dashboard_id": dashboard_id},
+        fn=_delete,
+        resource_fn=resource,
+    )
 
 
 @router.get("/announcements", response_model=list[AnnouncementOut])
@@ -466,25 +501,21 @@ async def add_announcement(
     """Publish a new active announcement targeted at specific security groups."""
     action = "announcement_create"
     _check_target_environment(request, admin, action, "announcement:new")
-    idem = _check_idempotency(request, admin, action, payload.model_dump())
-    if idem and idem[2] is not None:
-        return idem[2]
-    created = create_announcement(
-        title=payload.title,
-        body=payload.body,
-        category=payload.category,
-        target_groups=payload.target_groups,
-        actor_email=admin.email,
-    )
-    return _finalize_mutation(
+    return _run_idempotent_mutation(
         request=request,
         actor=admin,
         action=action,
-        resource=f"announcement:{created['announcement_id']}",
-        result=created,
+        payload_for_hash=payload.model_dump(),
+        fn=lambda: create_announcement(
+            title=payload.title,
+            body=payload.body,
+            category=payload.category,
+            target_groups=payload.target_groups,
+            actor_email=admin.email,
+        ),
+        resource_fn=lambda created: f"announcement:{created['announcement_id']}",
         status_code=status.HTTP_201_CREATED,
-        idem_ctx=idem,
-        details={"title": created["title"]},
+        details_fn=lambda created: {"title": created["title"]},
     )
 
 
@@ -498,10 +529,20 @@ async def remove_announcement(
     action = "announcement_delete"
     resource = f"announcement:{announcement_id}"
     _check_target_environment(request, admin, action, resource)
-    if not delete_announcement(announcement_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Announcement not found.")
-    res = {"status": "deleted", "announcement_id": announcement_id}
-    return _finalize_mutation(request=request, actor=admin, action=action, resource=resource, result=res)
+
+    def _delete() -> dict[str, Any]:
+        if not delete_announcement(announcement_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Announcement not found.")
+        return {"status": "deleted", "announcement_id": announcement_id}
+
+    return _run_idempotent_mutation(
+        request=request,
+        actor=admin,
+        action=action,
+        payload_for_hash={"announcement_id": announcement_id},
+        fn=_delete,
+        resource_fn=resource,
+    )
 
 
 @router.get("/access-requests", response_model=list[AccessRequestOut])
@@ -525,27 +566,27 @@ async def update_access_request(
     action = "access_request_resolve"
     resource = f"access_request:{request_id}"
     _check_target_environment(request, actor, action, resource)
-    idem = _check_idempotency(request, actor, action, {"request_id": request_id, **payload.model_dump()})
-    if idem and idem[2] is not None:
-        return idem[2]
-
     normalized_status = "rejected" if payload.status == "denied" else payload.status
-    updated = resolve_access_request(
-        request_id=request_id,
-        status_val=normalized_status,
-        actor_email=actor.email,
-        grant_group=payload.grant_group,
-    )
-    if not updated:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Access request not found.")
-    return _finalize_mutation(
+
+    def _resolve() -> dict[str, Any]:
+        updated = resolve_access_request(
+            request_id=request_id,
+            status_val=normalized_status,
+            actor_email=actor.email,
+            grant_group=payload.grant_group,
+        )
+        if not updated:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Access request not found.")
+        return updated
+
+    return _run_idempotent_mutation(
         request=request,
         actor=actor,
         action=action,
-        resource=resource,
-        result=updated,
-        idem_ctx=idem,
-        details={"decision": payload.status, "grant_group": payload.grant_group},
+        payload_for_hash={"request_id": request_id, **payload.model_dump()},
+        fn=_resolve,
+        resource_fn=resource,
+        details_fn=lambda _u: {"decision": payload.status, "grant_group": payload.grant_group},
     )
 
 
@@ -584,21 +625,21 @@ async def admin_publish_brand_profile(
     resource = "brand:active"
     _check_target_environment(request, actor, action, resource)
     raw_payload = payload.model_dump(exclude_none=True)
-    idem = _check_idempotency(request, actor, action, raw_payload)
-    if idem and idem[2] is not None:
-        return idem[2]
-    try:
-        published = publish_brand_profile(raw_payload, actor_email=actor.email)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    return _finalize_mutation(
+
+    def _publish() -> dict[str, Any]:
+        try:
+            return publish_brand_profile(raw_payload, actor_email=actor.email)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    return _run_idempotent_mutation(
         request=request,
         actor=actor,
         action=action,
-        resource=f"brand:v{published['version']}",
-        result=published,
-        idem_ctx=idem,
-        details={"version": published["version"], "company_name": published["company_name"]},
+        payload_for_hash=raw_payload,
+        fn=_publish,
+        resource_fn=lambda published: f"brand:v{published['version']}",
+        details_fn=lambda published: {"version": published["version"], "company_name": published["company_name"]},
     )
 
 
@@ -612,20 +653,21 @@ async def admin_restore_brand_profile(
     action = "brand_restore"
     resource = f"brand:v{version}"
     _check_target_environment(request, actor, action, resource)
-    idem = _check_idempotency(request, actor, action, {"version": version})
-    if idem and idem[2] is not None:
-        return idem[2]
-    restored = restore_brand_profile(version, actor_email=actor.email)
-    if not restored:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Brand version {version} not found.")
-    return _finalize_mutation(
+
+    def _restore() -> dict[str, Any]:
+        restored = restore_brand_profile(version, actor_email=actor.email)
+        if not restored:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Brand version {version} not found.")
+        return restored
+
+    return _run_idempotent_mutation(
         request=request,
         actor=actor,
         action=action,
-        resource=f"brand:v{restored['version']}",
-        result=restored,
-        idem_ctx=idem,
-        details={"restored_from": version, "new_version": restored["version"]},
+        payload_for_hash={"version": version},
+        fn=_restore,
+        resource_fn=lambda restored: f"brand:v{restored['version']}",
+        details_fn=lambda restored: {"restored_from": version, "new_version": restored["version"]},
     )
 
 
@@ -638,18 +680,14 @@ async def admin_reset_brand_profile(
     action = "brand_reset"
     resource = "brand:active"
     _check_target_environment(request, actor, action, resource)
-    idem = _check_idempotency(request, actor, action, {})
-    if idem and idem[2] is not None:
-        return idem[2]
-    reset = reset_brand_profile(actor_email=actor.email)
-    return _finalize_mutation(
+    return _run_idempotent_mutation(
         request=request,
         actor=actor,
         action=action,
-        resource=f"brand:v{reset['version']}",
-        result=reset,
-        idem_ctx=idem,
-        details={"version": reset["version"]},
+        payload_for_hash={},
+        fn=lambda: reset_brand_profile(actor_email=actor.email),
+        resource_fn=lambda reset: f"brand:v{reset['version']}",
+        details_fn=lambda reset: {"version": reset["version"]},
     )
 
 
@@ -673,16 +711,23 @@ async def admin_upload_brand_logo(
             detail=f"Logo exceeds maximum size of {MAX_LOGO_BYTES // 1024} KB.",
         )
 
-    try:
-        saved = save_brand_logo(raw_bytes, alt_en=alt_en, alt_fr=alt_fr, actor_email=actor.email)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    def _upload() -> dict[str, Any]:
+        try:
+            return save_brand_logo(raw_bytes, alt_en=alt_en, alt_fr=alt_fr, actor_email=actor.email)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
-    return _finalize_mutation(
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return _run_idempotent_mutation(
         request=request,
         actor=actor,
         action=action,
-        resource=f"brand:logo:{saved['asset_id']}",
-        result=saved,
-        details={"asset_id": saved["asset_id"], "content_type": saved["content_type"], "size_bytes": saved["size_bytes"]},
+        payload_for_hash={"sha256": digest, "alt_en": alt_en, "alt_fr": alt_fr},
+        fn=_upload,
+        resource_fn=lambda saved: f"brand:logo:{saved['asset_id']}",
+        details_fn=lambda saved: {
+            "asset_id": saved["asset_id"],
+            "content_type": saved["content_type"],
+            "size_bytes": saved["size_bytes"],
+        },
     )

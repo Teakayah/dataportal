@@ -1,0 +1,35 @@
+{{- $app := index .Subcharts "platform-app" -}}
+{{- $ui := merge (dict "component" "app" "port" 8501 "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health" "command" (list "streamlit" "run" "app.py" "--server.port=8501" "--server.address=0.0.0.0" "--server.headless=true")) $app -}}
+{{ include "platform-app.deployment" $ui }}
+---
+{{ include "platform-app.service" $ui }}
+---
+{{ include "platform-app.ingress" $ui }}
+---
+{{ include "platform-app.networkpolicy" $app }}
+---
+{{ include "platform-app.pdb" $app }}
+---
+{{ include "platform-app.pvc" $app }}
+---
+{{ include "platform-app.configmap" $app }}
+---
+{{ include "platform-app.serviceaccount" $app }}
+---
+{{- $apiCtx := merge (dict "component" "api" "port" .Values.api.port "livenessPath" "/health/live" "readinessPath" "/health/ready" "allowedIngressComponents" (list "app") "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%v" .Values.api.port))) $app -}}
+{{ include "platform-app.deployment" $apiCtx }}
+---
+{{ include "platform-app.networkpolicy" $apiCtx }}
+---
+{{- $apiSvcValues := merge (dict "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.api.port "targetPort" .Values.api.port)) $app.Values -}}
+{{- $apiSvcCtx := merge (dict "component" "api" "Values" $apiSvcValues) $app -}}
+{{ include "platform-app.service" $apiSvcCtx }}
+---
+{{- $apiHpaValues := merge (dict "hpa" .Values.api.hpa) $app.Values -}}
+{{- $apiHpaCtx := merge (dict "component" "api" "Values" $apiHpaValues) $app -}}
+{{ include "platform-app.hpa" $apiHpaCtx }}
+---
+{{- $worker := merge (dict "component" "sync-worker" "denyIngress" true "command" (list "python" "-m" "src.sync_worker")) $app -}}
+{{ include "platform-app.deployment" $worker }}
+---
+{{ include "platform-app.networkpolicy" $worker }}

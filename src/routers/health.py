@@ -5,7 +5,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, status
 
-from src.db import _DB_LOCK, get_connection
+from src.db import check_readiness
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["meta"])
@@ -19,15 +19,9 @@ async def liveness() -> dict[str, str]:
 
 @router.get("/ready")
 async def readiness() -> dict[str, str]:
-    """Kubernetes readiness probe verifying DuckDB connectivity via ``SELECT 1``.
-
-    Raises:
-        HTTPException: 503 Service Unavailable if DuckDB cannot execute a query.
-    """
+    """Kubernetes readiness probe verifying Redis + RO DuckDB snapshot readiness."""
     try:
-        conn = get_connection()
-        with _DB_LOCK:
-            conn.execute("SELECT 1").fetchone()
+        check_readiness()
     except Exception as exc:
         logger.error("Readiness check failed: %s", exc)
         raise HTTPException(

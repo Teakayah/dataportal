@@ -1,24 +1,22 @@
-"""Authentication routes (Entra ID OIDC BFF flow, session/CSRF cookies, and dev personas)."""
+"""Authentication routes using ``platform_core.auth.RedisMSALSessionManager`` & ``BrowserAuth``."""
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
-import json
 import logging
 import secrets
-import time
 from typing import Optional
 from urllib.parse import urlencode, urlsplit
 
-import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
+from platform_core.auth import AuthError, RedisMSALSessionManager, sanitize_return_to
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from src.auth import (
-    get_mock_personas,
     AuthenticatedUser,
+    _infer_department,
     get_current_user,
+    get_mock_personas,
     list_mock_personas,
     try_get_optional_user,
     validate_token,
@@ -30,43 +28,20 @@ from src.config import (
     get_dd_app_url,
     get_environment,
     get_redirect_uri,
-    get_state_signing_key,
     get_tenant_id,
     is_mock_auth_enabled,
 )
+from src.db import get_runtime
 from src.models import MockLoginRequest, MockPersona, UserProfile
+from src.platform_auth import browser_auth
 from src.services import demo_handoff, session_store
 from src.services.dd_client import is_valid_table_segment
-from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool
-
-from src.platform_auth import browser_auth
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
-_OIDC_STATE_COOKIE = "dd_oidc_state"
-_OIDC_STATE_TTL = 300
+_OIDC_BINDING_COOKIE = "dd_oidc_binding"
 _HANDOFF_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
-_CONSUMED_OIDC_STATES: dict[str, float] = {}
-
-
-def sanitize_return_to(raw: Optional[str]) -> str:
-    """Restrict post-login ``return_to`` redirects strictly to same-origin relative paths."""
-    if not raw or not isinstance(raw, str):
-        return "/"
-    trimmed = raw.strip()
-    if (
-        not trimmed.startswith("/")
-        or trimmed.startswith("//")
-        or "\\" in trimmed
-        or any(ch in trimmed for ch in ("\r", "\n", "\x00"))
-    ):
-        return "/"
-    parsed = urlsplit(trimmed)
-    if parsed.scheme or parsed.netloc:
-        return "/"
-    return trimmed
 
 
 class DemoHandoffCode(BaseModel):
@@ -77,48 +52,31 @@ class DemoSession(BaseModel):
     session: str = Field(pattern=r"^demo-session-[A-Za-z0-9_-]{43}$")
 
 
-def _b64url(data: bytes) -> str:
-    """Encode bytes as unpadded URL-safe base64."""
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _sign_oidc_state(payload: dict) -> str:
-    """Serialize and HMAC-sign an OIDC login state payload for cookie storage."""
-    raw = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = _b64url(hmac.new(get_state_signing_key(), raw.encode("ascii"), hashlib.sha256).digest())
-    return f"{raw}.{sig}"
-
-
-def _verify_oidc_state(cookie_val: str, expected_state: str) -> dict:
-    """Verify the signed ``dd_oidc_state`` cookie, expiration, and CSRF ``state`` parameter."""
-    if not cookie_val or "." not in cookie_val:
-        raise ValueError("Missing or malformed OIDC state cookie")
-    raw, sig = cookie_val.rsplit(".", 1)
-    expected_sig = _b64url(
-        hmac.new(get_state_signing_key(), raw.encode("ascii"), hashlib.sha256).digest()
+def _msal_session_manager() -> Optional[RedisMSALSessionManager]:
+    tenant_id = get_tenant_id()
+    client_id = get_client_id()
+    client_secret = get_client_secret()
+    if not tenant_id or not client_id or not client_secret:
+        return None
+    return RedisMSALSessionManager(
+        redis_client=get_runtime().redis,
+        client_id=client_id,
+        client_secret=client_secret,
+        tenant_id=tenant_id,
+        key_prefix="portal:oidc",
     )
-    if not hmac.compare_digest(sig, expected_sig):
-        raise ValueError("Invalid OIDC state signature")
-    padded = raw + "=" * (-len(raw) % 4)
-    payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    if not isinstance(payload, dict) or int(payload.get("exp", 0)) < int(time.time()):
-        raise ValueError("Expired OIDC state")
-    cookie_state = str(payload.get("state", ""))
-    if not cookie_state or not hmac.compare_digest(cookie_state, expected_state):
-        raise ValueError("Mismatched OIDC state")
-    return payload
 
 
 def _issue_session_cookies(response: Response, token: str, max_age: int = 3600) -> None:
     """Set ``dd_portal_session`` (HttpOnly) and ``dd_csrf_token`` cookies with env-aware flags."""
-    is_prod = get_environment() == "production"
+    secure_cookie = get_environment() != "development"
     csrf_token = secrets.token_urlsafe(32)
     response.set_cookie(
         key="dd_portal_session",
         value=token,
         httponly=True,
         samesite="lax",
-        secure=is_prod,
+        secure=secure_cookie,
         path="/",
         max_age=max_age,
     )
@@ -127,7 +85,7 @@ def _issue_session_cookies(response: Response, token: str, max_age: int = 3600) 
         value=csrf_token,
         httponly=False,
         samesite="lax",
-        secure=is_prod,
+        secure=secure_cookie,
         path="/",
         max_age=max_age,
     )
@@ -135,9 +93,9 @@ def _issue_session_cookies(response: Response, token: str, max_age: int = 3600) 
 
 def _clear_session_cookies(response: Response) -> None:
     """Expire both ``dd_portal_session`` and ``dd_csrf_token`` cookies."""
-    is_prod = get_environment() == "production"
-    response.delete_cookie("dd_portal_session", path="/", samesite="lax", secure=is_prod)
-    response.delete_cookie("dd_csrf_token", path="/", samesite="lax", secure=is_prod)
+    secure_cookie = get_environment() != "development"
+    response.delete_cookie("dd_portal_session", path="/", samesite="lax", secure=secure_cookie)
+    response.delete_cookie("dd_csrf_token", path="/", samesite="lax", secure=secure_cookie)
 
 
 @router.get("/config")
@@ -170,64 +128,46 @@ async def auth_config(
 
 @router.get("/login")
 async def login(request: Request, return_to: Optional[str] = Query(default=None)):
-    """Initiate Entra ID OIDC Authorization Code + PKCE flow with signed state cookie."""
-    auth = browser_auth()
-    if auth is not None:
-        return await run_in_threadpool(auth.login, return_to)
-    tenant_id = get_tenant_id()
-    client_id = get_client_id()
-    client_secret = get_client_secret()
-    if not tenant_id or not client_id or not client_secret:
+    """Initiate Entra ID OIDC Authorization Code + PKCE flow via ``RedisMSALSessionManager``."""
+    b_auth = browser_auth()
+    if b_auth is not None:
+        return await run_in_threadpool(b_auth.login, return_to)
+
+    manager = _msal_session_manager()
+    if manager is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Entra ID SSO is not configured.",
         )
 
     redirect_uri = get_redirect_uri() or str(request.url_for("auth_callback"))
-    state = secrets.token_urlsafe(32)
-    nonce = secrets.token_urlsafe(32)
-    code_verifier = secrets.token_urlsafe(64)
-    code_challenge = _b64url(hashlib.sha256(code_verifier.encode("ascii")).digest())
-    safe_return = sanitize_return_to(return_to)
-
     audience = get_api_audience()
-    scopes = ["openid", "profile", "email"]
-    if audience:
-        scopes.append(f"{audience}/.default")
+    scopes = [f"{audience}/.default"] if audience else ["User.Read"]
+    binding = secrets.token_urlsafe(32)
+    try:
+        auth_url, _state = await run_in_threadpool(
+            manager.build_auth_url,
+            browser_binding=binding,
+            redirect_uri=redirect_uri,
+            scopes=scopes,
+            return_to=sanitize_return_to(return_to),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
-    signed_state = _sign_oidc_state(
-        {
-            "state": state,
-            "nonce": nonce,
-            "verifier": code_verifier,
-            "redirect_uri": redirect_uri,
-            "return_to": safe_return,
-            "exp": int(time.time()) + _OIDC_STATE_TTL,
-        }
+    response = RedirectResponse(
+        url=auth_url,
+        status_code=status.HTTP_302_FOUND,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
-    authorize_params = urlencode(
-        {
-            "client_id": client_id,
-            "response_type": "code",
-            "redirect_uri": redirect_uri,
-            "response_mode": "query",
-            "scope": " ".join(scopes),
-            "state": state,
-            "nonce": nonce,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-    )
-    authorize_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/authorize?{authorize_params}"
-    response = RedirectResponse(url=authorize_url, status_code=status.HTTP_302_FOUND)
     response.set_cookie(
-        key=_OIDC_STATE_COOKIE,
-        value=signed_state,
+        key=_OIDC_BINDING_COOKIE,
+        value=binding,
         httponly=True,
         samesite="lax",
-        secure=get_environment() == "production",
+        secure=get_environment() != "development",
         path="/api/v1/auth",
-        max_age=_OIDC_STATE_TTL,
+        max_age=manager.state_ttl_seconds,
     )
     return response
 
@@ -239,7 +179,7 @@ async def auth_callback(
     state: Optional[str] = None,
     error: Optional[str] = None,
 ):
-    """Handle Entra ID OIDC callback, exchange auth code with PKCE, and issue isolated session cookies."""
+    """Handle Entra ID OIDC callback via ``RedisMSALSessionManager`` with per-session MSAL cache."""
     if error:
         logger.warning("Entra ID OIDC callback returned error: %s", error)
         raise HTTPException(
@@ -252,140 +192,63 @@ async def auth_callback(
             detail="Missing OIDC authorization code or state.",
         )
 
-    auth = browser_auth()
-    if auth is not None:
-        return await run_in_threadpool(auth.callback, request, code, state)
-    tenant_id = get_tenant_id()
-    client_id = get_client_id()
-    client_secret = get_client_secret()
-    if not tenant_id or not client_id or not client_secret:
+    b_auth = browser_auth()
+    if b_auth is not None:
+        return await run_in_threadpool(b_auth.callback, request, code, state)
+
+    manager = _msal_session_manager()
+    if manager is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Entra ID SSO is not configured.",
         )
 
+    binding = request.cookies.get(_OIDC_BINDING_COOKIE, "")
     try:
-        state_payload = _verify_oidc_state(request.cookies.get(_OIDC_STATE_COOKIE, ""), state)
-    except Exception as exc:
+        msal_sid, msal_sess = await run_in_threadpool(
+            manager.complete_auth_code_flow,
+            code=code,
+            state=state,
+            browser_binding=binding,
+        )
+    except AuthError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired OIDC login state.",
+            detail=str(exc),
         ) from exc
 
-    now_ts = time.time()
-    for stale_k in [k for k, exp_ts in _CONSUMED_OIDC_STATES.items() if exp_ts <= now_ts]:
-        _CONSUMED_OIDC_STATES.pop(stale_k, None)
-    if state in _CONSUMED_OIDC_STATES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="OIDC login state has already been used.",
-        )
-    _CONSUMED_OIDC_STATES[state] = float(state_payload.get("exp", now_ts + _OIDC_STATE_TTL))
-
-    redirect_uri = str(state_payload.get("redirect_uri") or get_redirect_uri() or str(request.url_for("auth_callback")))
-    code_verifier = str(state_payload.get("verifier", ""))
-    expected_nonce = str(state_payload.get("nonce", ""))
-    return_to = sanitize_return_to(state_payload.get("return_to"))
-
-    token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            token_resp = await client.post(
-                token_url,
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "code": code,
-                    "redirect_uri": redirect_uri,
-                    "code_verifier": code_verifier,
-                },
-            )
-            token_resp.raise_for_status()
-            token_data = token_resp.json()
-    except Exception as exc:
-        logger.warning("Entra ID token exchange failed: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to complete token exchange with Entra ID.",
-        ) from exc
-
-    id_token = token_data.get("id_token") if isinstance(token_data, dict) else None
-    access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
-    id_user: Optional[AuthenticatedUser] = None
-    if id_token:
-        try:
-            id_user = await validate_token(id_token, audience_override=client_id, expected_nonce=expected_nonce)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid OIDC ID token.",
-            ) from exc
-
-    session_user: Optional[AuthenticatedUser] = None
-    session_raw_token: Optional[str] = None
-    for candidate in (access_token, id_token):
-        if not candidate:
-            continue
-        try:
-            session_user = await validate_token(candidate)
-            session_raw_token = candidate
-            break
-        except ValueError:
-            continue
-
-    if not session_user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Entra ID response did not include a valid portal session token.",
-        )
-
-    if id_user is not None and id_user.oid != session_user.oid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="OIDC ID token and access token subject mismatch.",
-        )
-
-    raw_expires = token_data.get("expires_in", 3600)
-    try:
-        max_age = max(60, min(int(raw_expires), 86400))
-    except (TypeError, ValueError):
-        max_age = 3600
-
-    # Revoke any previous session before issuing a fresh cryptographic session ID
     old_cookie = request.cookies.get("dd_portal_session", "")
     if old_cookie:
         session_store.revoke_session(old_cookie)
 
+    groups = list(msal_sess.get("groups") or [])
+    roles = list(msal_sess.get("roles") or [])
     session_id = session_store.create_session(
-        oid=session_user.oid,
-        email=session_user.email,
-        name=session_user.name,
-        department=session_user.department,
-        groups=session_user.groups,
-        roles=session_user.roles,
-        raw_token=session_raw_token,
-        ttl_seconds=max_age,
+        oid=str(msal_sess.get("oid") or ""),
+        email=str(msal_sess.get("email") or ""),
+        name=str(msal_sess.get("name") or ""),
+        department=_infer_department(groups),
+        groups=groups,
+        roles=roles,
+        raw_token=msal_sid,
+        ttl_seconds=manager.session_ttl_seconds,
     )
 
+    return_to = sanitize_return_to(msal_sess.get("return_to"))
     response = RedirectResponse(url=return_to, status_code=status.HTTP_302_FOUND)
     response.delete_cookie(
-        _OIDC_STATE_COOKIE,
+        _OIDC_BINDING_COOKIE,
         path="/api/v1/auth",
         samesite="lax",
-        secure=get_environment() == "production",
+        secure=get_environment() != "development",
     )
-    _issue_session_cookies(response, session_id, max_age=max_age)
+    _issue_session_cookies(response, session_id, max_age=manager.session_ttl_seconds)
     return response
 
 
 @router.get("/personas", response_model=list[MockPersona])
 async def get_personas():
-    """List available development mock personas.
-
-    Raises:
-        HTTPException: 404 when mock authentication is disabled (e.g., in production).
-    """
+    """List available development mock personas (404 outside development)."""
     if not is_mock_auth_enabled():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -396,14 +259,7 @@ async def get_personas():
 
 @router.post("/mock-login")
 async def mock_login(payload: MockLoginRequest, request: Request, response: Response):
-    """Authenticate as a development mock persona and set the ``dd_portal_session`` cookie.
-
-    Security invariant: strictly rejected with 403 whenever ``is_mock_auth_enabled()``
-    is False (production or ``ENABLE_MOCK_AUTH=false``).
-
-    Raises:
-        HTTPException: 403 if mock auth is disabled; 404 if the persona ID is unknown.
-    """
+    """Authenticate as a development mock persona and set the ``dd_portal_session`` cookie."""
     if not is_mock_auth_enabled():
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -445,31 +301,33 @@ async def mock_login(payload: MockLoginRequest, request: Request, response: Resp
 @router.post("/logout")
 async def logout(request: Request, response: Response):
     """Revoke server-side session, clear cookies, and return optional Entra RP-initiated logout URL."""
-    auth = browser_auth()
-    if auth is not None:
-        logout_url = await run_in_threadpool(auth.sign_out, request, response)
+    b_auth = browser_auth()
+    if b_auth is not None:
+        logout_url = await run_in_threadpool(b_auth.sign_out, request, response)
         return {"status": "signed_out", "logout_url": logout_url}
+
     old_cookie = request.cookies.get("dd_portal_session", "")
     if old_cookie:
+        rec = session_store.get_session(old_cookie)
+        if rec and isinstance(rec.get("raw_token"), str) and not rec["raw_token"].startswith("mock-"):
+            mgr = _msal_session_manager()
+            if mgr:
+                mgr.delete_session(rec["raw_token"])
         session_store.revoke_session(old_cookie)
         if is_mock_auth_enabled():
             demo_handoff.revoke_session(old_cookie)
     _clear_session_cookies(response)
 
     logout_url: Optional[str] = None
-    tenant_id = get_tenant_id()
-    client_id = get_client_id()
-    if tenant_id and client_id and not is_mock_auth_enabled():
+    mgr = _msal_session_manager()
+    if mgr is not None and not is_mock_auth_enabled():
         redirect_uri = get_redirect_uri()
         post_logout = "/"
         if redirect_uri:
             parsed = urlsplit(redirect_uri)
             if parsed.scheme in {"http", "https"} and parsed.netloc:
                 post_logout = f"{parsed.scheme}://{parsed.netloc}/"
-        logout_url = (
-            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/logout?"
-            + urlencode({"post_logout_redirect_uri": post_logout})
-        )
+        logout_url = mgr.build_logout_url(post_logout)
     return {"status": "signed_out", "logout_url": logout_url}
 
 

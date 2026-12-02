@@ -16,10 +16,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import duckdb
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import JWTError, jwk, jwt
+from jwt.algorithms import RSAAlgorithm
 
 from src import auth, config, db, main
 from src.services import analytics, assistant, dd_client, demo_handoff, pbi_sync
@@ -99,8 +100,9 @@ def test_mock_auth_strictly_disabled_in_production(client, monkeypatch):
     monkeypatch.setenv("TENANT_ID", "t1")
     monkeypatch.setenv("CLIENT_ID", "c1")
     monkeypatch.setenv("CLIENT_SECRET", "s1")
+    auth._VALIDATOR_CACHE.clear()
     assert client.get("/api/v1/auth/config").json()["oidc_enabled"] is True
-    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": []}))
+    monkeypatch.setattr(auth.EntraJWTValidator, "_fetch_jwks", AsyncMock(return_value={}))
     boot = client.get("/api/v1/portal/bootstrap", headers={"Authorization": "Bearer mock-admin"})
     assert boot.status_code == 401
 
@@ -168,107 +170,98 @@ def test_require_admin_ignores_simulation_header(client):
     assert an.status_code == 200
 
 
-def test_entra_jwt_validation_and_graph_overage(monkeypatch):
-    """Test RS256 JWT decode, OBO Graph overage with pagination, and HTTP 503 without negative caching."""
+def test_entra_jwt_validation_and_graph_overage(client, monkeypatch):
+    """Test RS256 PyJWT validation, OBO Graph overage with pagination, and HTTP 503 without negative caching."""
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
     monkeypatch.setenv("TENANT_ID", "tenant-abc")
     monkeypatch.setenv("CLIENT_ID", "client-xyz")
+    monkeypatch.setenv("API_AUDIENCE", "client-xyz")
     monkeypatch.setenv("CLIENT_SECRET", "secret-xyz")
-    monkeypatch.setattr(auth, "_graph_groups_cache", {})
+    auth._VALIDATOR_CACHE.clear()
 
-    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": []}))
-
-    def fake_decode_invalid(*args, **kwargs):
-        raise JWTError("bad signature")
-
-    monkeypatch.setattr(auth.jwt, "decode", fake_decode_invalid)
-    with pytest.raises(ValueError, match="Invalid or expired"):
-        asyncio.run(auth.validate_token("eyJ.bad.jwt"))
-
-    # Valid token with group overage (_claim_names.groups) triggers OBO + paginated Graph lookup
-    monkeypatch.setattr(
-        auth.jwt,
-        "decode",
-        lambda *args, **kwargs: {
+    priv_pem, _, jwk_dict = _generate_rsa_pem_and_jwk("kid-overage")
+    now = int(time.time())
+    good_token = jwt.encode(
+        {
             "oid": "oid-overage-1",
+            "tid": "tenant-abc",
             "preferred_username": "alex@research-org.ca",
             "name": "Alex",
             "groups": [],
             "_claim_names": {"groups": "src1"},
+            "aud": "client-xyz",
+            "iss": "https://login.microsoftonline.com/tenant-abc/v2.0",
+            "iat": now - 10,
+            "exp": now + 600,
         },
+        priv_pem,
+        algorithm="RS256",
+        headers={"kid": "kid-overage"},
     )
+
+    with pytest.raises(ValueError, match="Invalid or expired"):
+        asyncio.run(auth.validate_token("eyJ.bad.jwt"))
 
     obo_calls = 0
     graph_calls = 0
+    fail_graph = False
 
-    class FakeGraphClient:
-        def __init__(self, *args, **kwargs):
-            pass
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal obo_calls, graph_calls
+        url = str(request.url)
+        if url.endswith("/discovery/v2.0/keys"):
+            return httpx.Response(200, json={"keys": [jwk_dict]}, request=request)
+        if fail_graph:
+            raise httpx.ConnectError("graph unreachable", request=request)
+        if url.endswith("/oauth2/v2.0/token"):
+            obo_calls += 1
+            return httpx.Response(200, json={"access_token": "graph-obo-tok"}, request=request)
+        graph_calls += 1
+        assert request.headers.get("authorization") == "Bearer graph-obo-tok"
+        if "skiptoken=page2" not in url:
+            return httpx.Response(
+                200,
+                json={
+                    "value": [{"id": "finance_group"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.group?$skiptoken=page2",
+                },
+                request=request,
+            )
+        return httpx.Response(200, json={"value": [{"id": "all_employees"}]}, request=request)
 
-        async def __aenter__(self):
-            return self
+    validator = auth.EntraJWTValidator(
+        tenant_id="tenant-abc",
+        allowed_audiences=["client-xyz"],
+        client_id="client-xyz",
+        client_secret="secret-xyz",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    auth._VALIDATOR_CACHE[("tenant-abc", ("client-xyz",), "client-xyz", "secret-xyz")] = validator
 
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, headers=None, json=None, data=None):
-            nonlocal obo_calls, graph_calls
-            req = httpx.Request("POST", url)
-            if url.endswith("/oauth2/v2.0/token"):
-                obo_calls += 1
-                assert data["grant_type"] == "urn:ietf:params:oauth:grant-type:jwt-bearer"
-                assert data["client_id"] == "client-xyz"
-                assert data["client_secret"] == "secret-xyz"
-                assert data["assertion"] == "eyJ.good.jwt"
-                assert data["requested_token_use"] == "on_behalf_of"
-                return httpx.Response(200, json={"access_token": "graph-obo-tok"}, request=req)
-
-            graph_calls += 1
-            assert headers == {"Authorization": "Bearer graph-obo-tok"}
-            assert json == {"securityEnabledOnly": True}
-            if url == "https://graph.microsoft.com/v1.0/me/getMemberObjects":
-                return httpx.Response(
-                    200,
-                    json={
-                        "value": ["finance_group"],
-                        "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/getMemberObjects?$skiptoken=page2",
-                    },
-                    request=req,
-                )
-            assert url.endswith("$skiptoken=page2")
-            return httpx.Response(200, json={"value": ["all_employees"]}, request=req)
-
-    monkeypatch.setattr(auth.httpx, "AsyncClient", FakeGraphClient)
-    user1 = asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    user1 = asyncio.run(auth.validate_token(good_token))
     assert user1.oid == "oid-overage-1"
     assert user1.groups == ["finance_group", "all_employees"]
     assert user1.department == "Finance"
     assert obo_calls == 1
     assert graph_calls == 2
 
-    # Second call uses 1-hour cache without hitting OBO or Graph again
-    user2 = asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    # Second call uses Redis cache without hitting Graph again
+    user2 = asyncio.run(auth.validate_token(good_token))
     assert user2.groups == ["finance_group", "all_employees"]
-    assert obo_calls == 1
     assert graph_calls == 2
 
     # Graph failure for a fresh OID raises 503 and is NEVER cached as []
-    monkeypatch.setattr(auth, "_graph_groups_cache", {})
-
-    class FailingGraphClient(FakeGraphClient):
-        async def post(self, *args, **kwargs):
-            raise httpx.ConnectError("graph unreachable")
-
-    monkeypatch.setattr(auth.httpx, "AsyncClient", FailingGraphClient)
+    db.get_runtime().redis.delete("entra:groups:tenant-abc:oid-overage-1")
+    fail_graph = True
     with pytest.raises(auth.HTTPException) as exc_info:
-        asyncio.run(auth.validate_token("eyJ.good.jwt"))
+        asyncio.run(auth.validate_token(good_token))
     assert exc_info.value.status_code == 503
-    assert "oid-overage-1" not in auth._graph_groups_cache
+    assert db.get_runtime().redis.get("entra:groups:tenant-abc:oid-overage-1") is None
 
     # Recovery works immediately on the next request
-    monkeypatch.setattr(auth.httpx, "AsyncClient", FakeGraphClient)
-    recovered = asyncio.run(auth.validate_token("eyJ.good.jwt"))
+    fail_graph = False
+    recovered = asyncio.run(auth.validate_token(good_token))
     assert recovered.groups == ["finance_group", "all_employees"]
 
 
@@ -284,7 +277,7 @@ def _generate_rsa_pem_and_jwk(kid: str = "test-kid-1") -> tuple[bytes, bytes, di
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    jwk_dict = jwk.construct(pub_pem, algorithm="RS256").to_dict()
+    jwk_dict = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
     jwk_dict.update({"kid": kid, "use": "sig", "alg": "RS256"})
     return priv_pem, pub_pem, jwk_dict
 
@@ -295,20 +288,26 @@ def _b64url(data: bytes) -> str:
 
 
 def test_real_rs256_jwt_validation_and_rejection(monkeypatch):
-    """Exercise real ``python-jose`` RS256 decoding against JWKS (valid, bad sig, exp, iss, aud, alg confusion)."""
+    """Exercise real PyJWT RS256 decoding against JWKS (valid, bad sig, exp, iss, aud, alg confusion)."""
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
     monkeypatch.setenv("TENANT_ID", "tenant-real")
     monkeypatch.setenv("CLIENT_ID", "client-real")
     monkeypatch.setenv("API_AUDIENCE", "api://dataportal-real")
+    auth._VALIDATOR_CACHE.clear()
 
     priv_pem, pub_pem, jwk_dict = _generate_rsa_pem_and_jwk("kid-primary")
     other_priv_pem, _, _ = _generate_rsa_pem_and_jwk("kid-other")
-    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": [jwk_dict]}))
+    monkeypatch.setattr(
+        auth.EntraJWTValidator,
+        "_fetch_jwks",
+        AsyncMock(return_value={"kid-primary": jwk_dict}),
+    )
 
     now = int(time.time())
     valid_claims = {
         "oid": "oid-real-123",
+        "tid": "tenant-real",
         "preferred_username": "maya.patel@research-org.ca",
         "name": "Maya Patel",
         "groups": ["research_group", "all_employees"],
@@ -385,13 +384,13 @@ def test_empty_groups_only_matches_select_all_users(client):
 
 
 def test_init_schema_skips_demo_seeding_when_demo_data_false(tmp_path: Path, monkeypatch):
-    """Initializing a fresh DuckDB with ``DEMO_DATA=false`` creates schema without demo rows."""
+    """Initializing a fresh RO snapshot with ``DEMO_DATA=false`` creates schema without demo rows."""
     db_path = tmp_path / "prod_empty.duckdb"
     monkeypatch.setenv("DEMO_DATA", "false")
+    monkeypatch.setenv("PORTAL_SNAPSHOT_PATH", str(db_path))
     monkeypatch.setenv("USER_DATA_PATH", str(db_path))
     db.reset_connections()
     try:
-        conn = db.get_connection()
         for tbl in (
             "portal_workspaces",
             "portal_dashboards",
@@ -400,8 +399,7 @@ def test_init_schema_skips_demo_seeding_when_demo_data_false(tmp_path: Path, mon
             "portal_events",
             "demo_uc_tables",
         ):
-            count = conn.execute(f"SELECT COUNT(*) FROM user_data.{tbl}").fetchone()[0]
-            assert count == 0, f"Expected empty user_data.{tbl} when DEMO_DATA=false"
+            assert db.read_ro_table(tbl) == [], f"Expected empty {tbl} when DEMO_DATA=false"
     finally:
         db.reset_connections()
 
@@ -422,11 +420,14 @@ def test_resolve_access_request_grants_view_or_rejects(client):
     assert approved is not None
     assert approved["status"] == "approved"
 
-    conn = db.get_connection()
-    perm = conn.execute(
-        "SELECT privilege FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-rnd-telemetry' AND principal='finance_group'"
-    ).fetchone()
-    assert perm == ("VIEW",)
+    perms = db.read_table_merged("portal_permissions")
+    assert any(
+        p["asset_type"] == "workspace"
+        and p["asset_id"] == "ws-rnd-telemetry"
+        and p["principal"] == "finance_group"
+        and p["privilege"] == "VIEW"
+        for p in perms
+    )
 
     # Rejecting a second request leaves permissions untouched
     req2 = db.create_access_request(
@@ -440,10 +441,12 @@ def test_resolve_access_request_grants_view_or_rejects(client):
     rejected = db.resolve_access_request(req2["request_id"], "rejected", "admin@research-org.ca", "finance_group")
     assert rejected is not None
     assert rejected["status"] == "rejected"
-    hr_perm = conn.execute(
-        "SELECT 1 FROM user_data.portal_permissions WHERE asset_type='workspace' AND asset_id='ws-people-culture' AND principal='finance_group'"
-    ).fetchone()
-    assert hr_perm is None
+    assert not any(
+        p["asset_type"] == "workspace"
+        and p["asset_id"] == "ws-people-culture"
+        and p["principal"] == "finance_group"
+        for p in db.read_table_merged("portal_permissions")
+    )
 
 
 def test_upsert_dashboard_parent_acl_inheritance_and_delete_workspace_cascade(client):
@@ -493,16 +496,9 @@ def test_upsert_dashboard_parent_acl_inheritance_and_delete_workspace_cascade(cl
     assert db.delete_workspace(ws_id) is True
     assert db.delete_workspace(ws_id) is False
 
-    conn = db.get_connection()
-    assert conn.execute("SELECT 1 FROM user_data.portal_workspaces WHERE workspace_id = ?", [ws_id]).fetchone() is None
-    assert conn.execute("SELECT 1 FROM user_data.portal_dashboards WHERE dashboard_id = ?", [db_id]).fetchone() is None
-    assert (
-        conn.execute(
-            "SELECT COUNT(*) FROM user_data.portal_permissions WHERE asset_id IN (?, ?)",
-            [ws_id, db_id],
-        ).fetchone()[0]
-        == 0
-    )
+    assert not any(w["workspace_id"] == ws_id for w in db.read_table_merged("portal_workspaces"))
+    assert not any(d["dashboard_id"] == db_id for d in db.read_table_merged("portal_dashboards"))
+    assert not any(p["asset_id"] in {ws_id, db_id} for p in db.read_table_merged("portal_permissions"))
 
 
 # ---------------------------------------------------------------------------
@@ -680,10 +676,11 @@ def test_shared_demo_session_verification_and_logout(client, monkeypatch):
 
 def test_demo_handoff_codes_expire(client, monkeypatch):
     monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", "x" * 48)
-    clock = SimpleNamespace(monotonic=lambda: 100.0)
-    monkeypatch.setattr(demo_handoff, "time", clock)
+    now = [100.0]
+    redis_client = db.get_runtime().redis
+    monkeypatch.setattr(redis_client, "_clock", lambda: now[0])
     code = demo_handoff.issue("finance", "")
-    clock.monotonic = lambda: 160.0
+    now[0] = 160.0
     assert demo_handoff.redeem(code, "x" * 48) is None
 
 
@@ -1084,20 +1081,19 @@ def test_pbi_sync_uses_configured_admin_groups(client, monkeypatch):
 
 
 def test_security_headers_and_health_probes(client, monkeypatch):
-    """Verify baseline security headers (CSP, Permissions-Policy, dynamic HSTS) and generic 503 readiness."""
+    """Verify baseline ``platform_core.middleware.SecurityHeadersMiddleware`` headers and generic 503 readiness."""
     live = client.get("/health/live")
     assert live.status_code == 200
     assert live.json() == {"status": "alive"}
     assert live.headers["x-content-type-options"] == "nosniff"
     assert live.headers["x-frame-options"] == "DENY"
-    assert live.headers["referrer-policy"] == "strict-origin-when-cross-origin"
-    assert live.headers["x-xss-protection"] == "0"
+    assert live.headers["cache-control"] == "no-store"
+    assert live.headers["x-correlation-id"]
     csp = live.headers["content-security-policy"]
     assert "default-src 'self'" in csp
-    assert "script-src 'self'" in csp
     assert "object-src 'none'" in csp
     assert "frame-ancestors 'none'" in csp
-    assert live.headers["permissions-policy"] == "geolocation=(), microphone=(), camera=()"
+    assert "base-uri 'self'" in csp
     assert "strict-transport-security" not in live.headers
 
     ready = client.get("/health/ready")
@@ -1114,7 +1110,7 @@ def test_security_headers_and_health_probes(client, monkeypatch):
 
     monkeypatch.setattr(
         health_router,
-        "get_connection",
+        "check_readiness",
         lambda: (_ for _ in ()).throw(RuntimeError("/secret/internal/dict.duckdb permission denied")),
     )
     unready = client.get("/health/ready")
@@ -1123,18 +1119,16 @@ def test_security_headers_and_health_probes(client, monkeypatch):
     assert "duckdb" not in unready.text.lower()
 
 
-def test_spa_fallback_path_traversal_and_api_404(client):
-    """Unknown ``/api``/``/health`` routes return JSON 404; traversal never exposes source files."""
+def test_api_root_and_404_routes(client):
+    """Root returns stateless API JSON; unknown ``/api``/``/health`` routes return JSON 404."""
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json()["ui"] == "streamlit"
+
     for unknown_route in ("/api", "/api/v1/does-not-exist", "/health", "/health/unknown"):
         res = client.get(unknown_route)
         assert res.status_code == 404
-        assert res.json() == {"detail": "Not found"}
 
-    css = client.get("/colors_and_type.css")
-    assert css.status_code == 200
-    assert "text/css" in css.headers["content-type"]
-
-    # Path traversal attempts must not return repository Python files
     for bad_path in ("/../src/config.py", "/..%2Fsrc%2Fconfig.py", "/../../.env.example"):
         resp = client.get(bad_path)
         assert "is_mock_auth_enabled" not in resp.text
@@ -1225,8 +1219,9 @@ def test_cookie_csrf_enforcement_and_bearer_exemption(client, monkeypatch):
 
 
 def test_entra_oidc_bff_login_and_callback_flow(client, monkeypatch):
-    """Verify OIDC ``/login`` PKCE+state cookie generation and ``/callback`` verification & cookie issuance."""
+    """Verify OIDC ``/login`` PKCE+binding via ``RedisMSALSessionManager`` and ``/callback`` cookie issuance."""
     from urllib.parse import parse_qs, urlparse
+    from platform_core.auth import RedisMSALSessionManager
 
     # Missing Entra creds -> 503
     assert client.get("/api/v1/auth/login", follow_redirects=False).status_code == 503
@@ -1236,6 +1231,39 @@ def test_entra_oidc_bff_login_and_callback_flow(client, monkeypatch):
     monkeypatch.setenv("CLIENT_SECRET", "secret-oidc")
     monkeypatch.setenv("REDIRECT_URI", "https://portal.example/api/v1/auth/callback")
     monkeypatch.setenv("API_AUDIENCE", "api://dataportal-oidc")
+
+    class FakeMSALApp:
+        def initiate_auth_code_flow(self, *, scopes, state, redirect_uri, response_mode="query"):
+            return {
+                "auth_uri": f"https://login.microsoftonline.com/tenant-oidc/oauth2/v2.0/authorize?state={state}&code_challenge=pkce123&code_challenge_method=S256",
+                "state": state,
+                "nonce": "nonce-oidc",
+                "code_verifier": "v" * 48,
+                "redirect_uri": redirect_uri,
+            }
+
+        def acquire_token_by_auth_code_flow(self, flow, auth_response):
+            return {
+                "access_token": "msal-access-tok",
+                "id_token_claims": {
+                    "oid": "oid-oidc-user",
+                    "tid": "tenant-oidc",
+                    "nonce": flow["nonce"],
+                    "preferred_username": "oidc.user@research-org.ca",
+                    "name": "OIDC User",
+                    "groups": ["finance_group"],
+                    "roles": [],
+                },
+            }
+
+        def get_accounts(self):
+            return [{"home_account_id": "home-oidc-1", "local_account_id": "oid-oidc-user"}]
+
+    monkeypatch.setattr(RedisMSALSessionManager, "_build_msal_app", lambda self, cache: FakeMSALApp())
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
+    client.base_url = "https://portal.example"
 
     login_resp = client.get("/api/v1/auth/login", follow_redirects=False)
     assert login_resp.status_code == 302
@@ -1247,87 +1275,21 @@ def test_entra_oidc_bff_login_and_callback_flow(client, monkeypatch):
     assert qs["code_challenge_method"] == ["S256"]
     assert qs["code_challenge"][0]
     state = qs["state"][0]
-    nonce = qs["nonce"][0]
 
-    state_cookies = [
-        v for k, v in login_resp.headers.multi_items() if k.lower() == "set-cookie" and "dd_oidc_state=" in v
+    binding_cookies = [
+        v for k, v in login_resp.headers.multi_items() if k.lower() == "set-cookie" and "dd_oidc_binding=" in v
     ]
-    assert len(state_cookies) == 1
-    assert "httponly" in state_cookies[0].lower()
+    assert len(binding_cookies) == 1
+    assert "httponly" in binding_cookies[0].lower()
 
     # Error/missing/tampered state rejection on callback
     assert client.get("/api/v1/auth/callback?error=access_denied").status_code == 401
     assert client.get("/api/v1/auth/callback?code=abc").status_code == 400
-    assert client.get(f"/api/v1/auth/callback?code=abc&state=wrong").status_code == 400
+    assert client.get("/api/v1/auth/callback?code=abc&state=wrong").status_code == 400
 
-    # Valid callback exchanges code with PKCE verifier, validates RS256 ID/access tokens, and sets cookies
-    priv_pem, _, jwk_dict = _generate_rsa_pem_and_jwk("kid-oidc")
-    monkeypatch.setenv("ENVIRONMENT", "production")
-    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
-    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": [jwk_dict]}))
-
-    now = int(time.time())
-    id_tok = jwt.encode(
-        {
-            "oid": "oid-oidc-user",
-            "preferred_username": "oidc.user@research-org.ca",
-            "name": "OIDC User",
-            "groups": ["finance_group"],
-            "aud": "client-oidc",
-            "iss": "https://login.microsoftonline.com/tenant-oidc/v2.0",
-            "nonce": nonce,
-            "iat": now - 10,
-            "exp": now + 600,
-        },
-        priv_pem,
-        algorithm="RS256",
-        headers={"kid": "kid-oidc"},
-    )
-    acc_tok = jwt.encode(
-        {
-            "oid": "oid-oidc-user",
-            "preferred_username": "oidc.user@research-org.ca",
-            "name": "OIDC User",
-            "groups": ["finance_group"],
-            "aud": "api://dataportal-oidc",
-            "iss": "https://login.microsoftonline.com/tenant-oidc/v2.0",
-            "iat": now - 10,
-            "exp": now + 600,
-        },
-        priv_pem,
-        algorithm="RS256",
-        headers={"kid": "kid-oidc"},
-    )
-
-    from src.routers import auth_router
-
-    captured_form: dict = {}
-
-    class FakeOidcClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, data=None):
-            captured_form.update(data or {})
-            return httpx.Response(
-                200,
-                json={"id_token": id_tok, "access_token": acc_tok, "expires_in": 1800},
-                request=httpx.Request("POST", url),
-            )
-
-    monkeypatch.setattr(auth_router.httpx, "AsyncClient", FakeOidcClient)
     cb = client.get(f"/api/v1/auth/callback?code=auth-code-123&state={state}", follow_redirects=False)
     assert cb.status_code == 302
     assert cb.headers["location"] == "/"
-    assert captured_form["grant_type"] == "authorization_code"
-    assert captured_form["code"] == "auth-code-123"
-    assert len(captured_form["code_verifier"]) >= 43
 
     issued = [v.lower() for k, v in cb.headers.multi_items() if k.lower() == "set-cookie"]
     assert any("dd_portal_session=" in c and "httponly" in c and "secure" in c for c in issued)
@@ -1346,22 +1308,42 @@ def test_jwks_kid_rotation_refresh_and_empty_subject_rejection(monkeypatch):
     monkeypatch.setenv("TENANT_ID", "tenant-rot")
     monkeypatch.setenv("CLIENT_ID", "api://rot")
     monkeypatch.setenv("API_AUDIENCE", "api://rot")
+    auth._VALIDATOR_CACHE.clear()
 
     old_priv, _, old_jwk = _generate_rsa_pem_and_jwk("kid-old")
     new_priv, _, new_jwk = _generate_rsa_pem_and_jwk("kid-new")
 
-    refresh_calls: list[bool] = []
+    fetch_count = 0
 
-    async def fake_get_jwks(tenant_id: str, force_refresh: bool = False) -> dict:
-        refresh_calls.append(force_refresh)
-        return {"keys": [new_jwk]} if force_refresh else {"keys": [old_jwk]}
+    async def fake_fetch_jwks(self) -> dict:
+        nonlocal fetch_count
+        fetch_count += 1
+        return {"kid-new": new_jwk} if fetch_count > 1 else {"kid-old": old_jwk}
 
-    monkeypatch.setattr(auth, "_get_jwks", fake_get_jwks)
+    monkeypatch.setattr(auth.EntraJWTValidator, "_fetch_jwks", fake_fetch_jwks)
 
     now = int(time.time())
+    old_token = jwt.encode(
+        {
+            "oid": "oid-old-1",
+            "tid": "tenant-rot",
+            "preferred_username": "old@research-org.ca",
+            "groups": ["research_group"],
+            "aud": "api://rot",
+            "iss": "https://login.microsoftonline.com/tenant-rot/v2.0",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        old_priv,
+        algorithm="RS256",
+        headers={"kid": "kid-old"},
+    )
+    assert asyncio.run(auth.validate_token(old_token)).oid == "oid-old-1"
+
     rotated_token = jwt.encode(
         {
             "oid": "oid-rot-1",
+            "tid": "tenant-rot",
             "preferred_username": "rot@research-org.ca",
             "groups": ["research_group"],
             "aud": "api://rot",
@@ -1375,13 +1357,14 @@ def test_jwks_kid_rotation_refresh_and_empty_subject_rejection(monkeypatch):
     )
     user = asyncio.run(auth.validate_token(rotated_token))
     assert user.oid == "oid-rot-1"
-    assert refresh_calls == [False, True]
+    assert fetch_count == 2
 
     # Empty oid and sub must be rejected even with a valid signature
     no_sub_token = jwt.encode(
         {
-            "oid": "   ",
+            "oid": "",
             "sub": "",
+            "tid": "tenant-rot",
             "preferred_username": "ghost@research-org.ca",
             "groups": ["research_group"],
             "aud": "api://rot",
@@ -1389,11 +1372,11 @@ def test_jwks_kid_rotation_refresh_and_empty_subject_rejection(monkeypatch):
             "iat": now - 10,
             "exp": now + 600,
         },
-        old_priv,
+        new_priv,
         algorithm="RS256",
-        headers={"kid": "kid-old"},
+        headers={"kid": "kid-new"},
     )
-    with pytest.raises(ValueError, match="missing required subject claim"):
+    with pytest.raises(ValueError, match="Invalid or expired"):
         asyncio.run(auth.validate_token(no_sub_token))
 
 

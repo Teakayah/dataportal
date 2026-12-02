@@ -20,9 +20,7 @@ __pycache__/
 htmlcov/
 .venv/
 venv/
-frontend/node_modules/
-frontend/dist/
 portal.config*.yaml
-rendered-k8s/
+rendered-values*.yaml
 charts/
 values*.yaml

@@ -1,42 +1,33 @@
 # Single-file integration template for Data Portal.
 # Copy to `portal.config.yaml` (gitignored), fill in your target environment values,
-# and render `.env` + `rendered-k8s/` with:
-#   python scripts/configure_env.py portal.config.yaml --out-env .env --out-k8s rendered-k8s --emit-configmap
+# and render `.env` + Helm values override with:
+#   python scripts/configure_env.py portal.config.yaml --out-env .env --out-helm-values values.env.yaml
 #
-# Never commit `portal.config.yaml` or `.env` containing real client secrets or API keys.
+# Never commit `portal.config.yaml`, `.env`, or values files containing real client secrets or API keys.
 
 app:
-  # "development" or "production"
   environment: development
-  # Build commit SHA surfaced on /api/v1/admin/status
   git_sha: unknown
-  # Container / uvicorn listening port
   port: 8000
-  # Only honored when environment == "development"
+  ui_port: 8501
   enable_mock_auth: true
-  # Populate sample Power BI catalog, demo UC tables, notices, and 14d events on empty DB
-  # Production deployments should set false
   demo_data: true
-  # Explicit CORS origins (never use "*" with credentials).
-  # In production Kubernetes, leave empty to default to https://<kubernetes.ingress_host> or set explicitly.
+  airgapped_mode: false
   allowed_origins:
     - http://localhost:8000
     - http://127.0.0.1:8000
-    - http://localhost:5173
-    - http://127.0.0.1:5173
+    - http://localhost:8501
+    - http://127.0.0.1:8501
 
 auth:
-  # Microsoft Entra ID OIDC / JWKS configuration
   tenant_id: ""
   client_id: ""
   client_secret: ""
-  # Leave blank to fall back to auth.client_id
   api_audience: ""
   redirect_uri: http://localhost:8000/api/v1/auth/callback
   platform_auth_enabled: false
   platform_dictionary_scope: ""
   platform_api_scope: Portal.Access
-  # Production deployments should use Entra ID Group Object IDs
   admin_groups:
     - admin_group
     - mock_admin_group
@@ -49,51 +40,47 @@ auth:
     - admin_group
     - mock_admin_group
 
+redis:
+  url: ""
+  password_secret: redis-auth
+  url_secret: redis-auth
+  tls_enabled: true
+  appendonly: true
+
 storage:
-  # Companion datadictionnary read-only DuckDB (in Kubernetes: /data/dict.duckdb)
   duckdb_catalog_path: ./data/dict.duckdb
-  # Data Portal operational DuckDB store (in Kubernetes: /data/portal_user_data.duckdb)
-  user_data_path: ./data/portal_user_data.duckdb
+  snapshot_path: ./data/portal_snapshot.duckdb
+  sync_interval_seconds: 5.0
+
+databricks:
+  server_hostname: ""
+  http_path: ""
+  catalog: ""
+  schema: ""
 
 datadictionary:
-  # Companion Streamlit UI URL (in Kubernetes behind ingress: /dictionary)
   app_url: http://localhost:8501
-  # Companion dd-api FastAPI base URL (in Kubernetes: http://dd-api-service:8080; blank uses local fallback)
   api_url: http://localhost:8080
-  # Set true in joint local dev / Compose so table lookups fail closed if dd-api is unreachable
   api_required: false
-  # Optional Data Dictionary persona manifest (e.g. ../datadictionnary-joint-demo/src/demo/personas.json)
   demo_personas_path: ""
 
 powerbi:
-  # Optional Service Principal credentials for live Power BI REST API sync
   tenant_id: ""
   client_id: ""
   client_secret: ""
 
 assistant_llm:
-  # Optional HTTP POST JSON endpoint + Bearer key for Guided Helper summary enrichment
   endpoint: ""
   api_key: ""
 
-kubernetes:
+helm:
   namespace: data-dictionary
   image_repository: ghcr.io/org/data-portal
   image_tag: latest
-  # Optional imagePullSecrets name when pulling from a private registry
-  image_pull_secret: ""
   ingress_class_name: nginx
-  # Replace .internal host and letsencrypt-prod when deploying with real DNS / internal CA
   ingress_host: datadictionary.internal
   tls_secret_name: dd-tls-cert
   cert_manager_cluster_issuer: letsencrypt-prod
   ingress_controller_namespace: ingress-nginx
-  # Companion datadictionnary Services and shared cluster objects
-  dd_service_name: dd-service
-  dd_service_port: 8501
-  dd_api_service_name: dd-api-service
-  dd_api_service_port: 8080
-  dd_api_app_label: dd-api
-  pvc_name: dd-data
-  configmap_name: dd-config
-  secret_name: dd-secrets
+  pvc_size: 5Gi
+  replicas: 2

@@ -7,10 +7,10 @@ import uuid
 from unittest.mock import AsyncMock
 
 import httpx
-from jose import jwt
+import jwt
 
 from src import auth
-from src.db import get_connection
+from src.db import get_pending_sync_depth
 from src.services import session_store
 from tests.test_services_and_security import _generate_rsa_pem_and_jwk
 
@@ -192,9 +192,8 @@ def test_scoped_admin_role_matrix_and_headers(client, monkeypatch):
     assert first_sync.headers["x-correlation-id"] == corr_id
     sync_id_1 = first_sync.json()["sync_id"]
 
-    # Repeated request with same Idempotency-Key returns cached result without creating a new pending_sync row
-    conn = get_connection()
-    count_before = conn.execute("SELECT COUNT(*) FROM user_data.pending_sync").fetchone()[0]
+    # Repeated request with same Idempotency-Key returns cached result without appending to stream:pending_sync
+    count_before = get_pending_sync_depth()
     second_sync = client.post(
         "/api/v1/admin/sync-utilization",
         headers={
@@ -206,7 +205,7 @@ def test_scoped_admin_role_matrix_and_headers(client, monkeypatch):
     )
     assert second_sync.status_code == 200
     assert second_sync.json()["sync_id"] == sync_id_1
-    count_after = conn.execute("SELECT COUNT(*) FROM user_data.pending_sync").fetchone()[0]
+    count_after = get_pending_sync_depth()
     assert count_after == count_before
 
     # Wrong X-Target-Environment returns 409 Conflict and logs audit event
@@ -254,11 +253,17 @@ def test_scoped_admin_role_matrix_and_headers(client, monkeypatch):
 
     # Production mode rejects sentinel mock role tokens and extracts Entra JWT `roles` claim
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
     monkeypatch.setenv("TENANT_ID", "tenant-roles")
     monkeypatch.setenv("CLIENT_ID", "client-roles")
     monkeypatch.setenv("API_AUDIENCE", "api://roles")
+    auth._VALIDATOR_CACHE.clear()
     priv_pem, _, jwk_dict = _generate_rsa_pem_and_jwk("kid-roles")
-    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": [jwk_dict]}))
+    monkeypatch.setattr(
+        auth.EntraJWTValidator,
+        "_fetch_jwks",
+        AsyncMock(return_value={"kid-roles": jwk_dict}),
+    )
 
     assert client.get("/api/v1/admin/status", headers=ops_h).status_code == 401
 
@@ -286,91 +291,63 @@ def test_scoped_admin_role_matrix_and_headers(client, monkeypatch):
 
 def test_oidc_return_to_open_redirect_guard_session_isolation_and_logout(client, monkeypatch):
     """Verify deep-link return_to sanitization, state replay rejection, per-user session isolation, and Entra logout URL."""
+    from urllib.parse import parse_qs, urlparse
+    from platform_core.auth import RedisMSALSessionManager
+
     monkeypatch.setenv("TENANT_ID", "tenant-sso")
     monkeypatch.setenv("CLIENT_ID", "client-sso")
     monkeypatch.setenv("CLIENT_SECRET", "secret-sso")
     monkeypatch.setenv("REDIRECT_URI", "https://portal.example/api/v1/auth/callback")
     monkeypatch.setenv("API_AUDIENCE", "api://dataportal-sso")
 
+    class FakeMSALApp:
+        def initiate_auth_code_flow(self, *, scopes, state, redirect_uri, response_mode="query"):
+            return {
+                "auth_uri": f"https://login.microsoftonline.com/tenant-sso/oauth2/v2.0/authorize?state={state}&code_challenge=abc&code_challenge_method=S256",
+                "state": state,
+                "nonce": "nonce-sso",
+                "code_verifier": "v" * 48,
+                "redirect_uri": redirect_uri,
+            }
+
+        def acquire_token_by_auth_code_flow(self, flow, auth_response):
+            return {
+                "access_token": "msal-acc-1",
+                "id_token_claims": {
+                    "oid": "oid-sso-1",
+                    "tid": "tenant-sso",
+                    "nonce": flow["nonce"],
+                    "preferred_username": "sso.user@research-org.ca",
+                    "name": "SSO User",
+                    "groups": ["finance_group"],
+                    "roles": [],
+                },
+            }
+
+        def get_accounts(self):
+            return [{"home_account_id": "home-sso-1", "local_account_id": "oid-sso-1"}]
+
+    monkeypatch.setattr(RedisMSALSessionManager, "_build_msal_app", lambda self, cache: FakeMSALApp())
+
     # 1. Open-redirect payloads on return_to fall back safely to "/"
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
+    client.base_url = "https://portal.example"
     for evil in ("https://evil.com/phish", "//evil.com", "/\\evil.com", "javascript:alert(1)"):
         resp = client.get(f"/api/v1/auth/login?return_to={evil}", follow_redirects=False)
         assert resp.status_code == 302
-        from urllib.parse import parse_qs, urlparse
-
         state = parse_qs(urlparse(resp.headers["location"]).query)["state"][0]
-        from src.routers.auth_router import _verify_oidc_state
-
-        cookie_val = resp.cookies.get("dd_oidc_state")
-        assert _verify_oidc_state(cookie_val, state)["return_to"] == "/"
+        binding = resp.cookies.get("dd_oidc_binding")
+        assert binding
+        cb = client.get(f"/api/v1/auth/callback?code=c0&state={state}", follow_redirects=False)
+        assert cb.status_code == 302
+        assert cb.headers["location"] == "/"
 
     # 2. Valid relative deep-link return_to is preserved across OIDC login -> callback
     login_resp = client.get("/api/v1/auth/login?return_to=/workspaces?domain=Finance", follow_redirects=False)
     assert login_resp.status_code == 302
-    from urllib.parse import parse_qs, urlparse
+    state = parse_qs(urlparse(login_resp.headers["location"]).query)["state"][0]
 
-    qs = parse_qs(urlparse(login_resp.headers["location"]).query)
-    state = qs["state"][0]
-    nonce = qs["nonce"][0]
-
-    priv_pem, _, jwk_dict = _generate_rsa_pem_and_jwk("kid-sso")
-    monkeypatch.setenv("ENVIRONMENT", "production")
-    monkeypatch.setenv("ENABLE_MOCK_AUTH", "false")
-    monkeypatch.setattr(auth, "_get_jwks", AsyncMock(return_value={"keys": [jwk_dict]}))
-
-    now = int(time.time())
-    id_tok = jwt.encode(
-        {
-            "oid": "oid-sso-1",
-            "preferred_username": "sso.user@research-org.ca",
-            "name": "SSO User",
-            "groups": ["finance_group"],
-            "aud": "client-sso",
-            "iss": "https://login.microsoftonline.com/tenant-sso/v2.0",
-            "nonce": nonce,
-            "iat": now - 10,
-            "exp": now + 600,
-        },
-        priv_pem,
-        algorithm="RS256",
-        headers={"kid": "kid-sso"},
-    )
-    acc_tok = jwt.encode(
-        {
-            "oid": "oid-sso-1",
-            "preferred_username": "sso.user@research-org.ca",
-            "name": "SSO User",
-            "groups": ["finance_group"],
-            "aud": "api://dataportal-sso",
-            "iss": "https://login.microsoftonline.com/tenant-sso/v2.0",
-            "iat": now - 10,
-            "exp": now + 600,
-        },
-        priv_pem,
-        algorithm="RS256",
-        headers={"kid": "kid-sso"},
-    )
-
-    from src.routers import auth_router
-
-    class FakeOidcClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, data=None):
-            return httpx.Response(
-                200,
-                json={"id_token": id_tok, "access_token": acc_tok, "expires_in": 1800},
-                request=httpx.Request("POST", url),
-            )
-
-    monkeypatch.setattr(auth_router.httpx, "AsyncClient", FakeOidcClient)
     cb = client.get(f"/api/v1/auth/callback?code=c1&state={state}", follow_redirects=False)
     assert cb.status_code == 302
     assert cb.headers["location"] == "/workspaces?domain=Finance"

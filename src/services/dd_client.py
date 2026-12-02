@@ -1,4 +1,4 @@
-"""Companion Data Dictionary client (``dd-api`` HTTP with shared DuckDB and demo fallbacks)."""
+"""Companion Data Dictionary client (``dd-api`` HTTP with RO DuckDB and demo fallbacks)."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +11,7 @@ import duckdb
 import httpx
 
 from src.config import dictionary_api_required, get_dd_api_url, get_duckdb_catalog_path
-from src.db import _DB_LOCK, _group_placeholders, get_connection
+from src.db import _group_placeholders, read_ro_table
 from src.services.demo_handoff import dictionary_table_link
 
 logger = logging.getLogger(__name__)
@@ -28,21 +28,13 @@ def _query_local_uc_tables(
     pinned_ids: Optional[set[str]] = None,
     search_query: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """Query authorized Unity Catalog tables from shared ``dict.duckdb`` or local demo tables.
-
-    Fallback order:
-    1. Read-only connection to ``DUCKDB_CATALOG_PATH`` (``tables_metadata`` + ``permissions_cache``)
-       when that file exists and contains ``tables_metadata``.
-    2. Portal's local ``user_data.demo_uc_tables`` / ``demo_uc_permissions`` (with column search).
-    """
+    """Query authorized Unity Catalog tables from shared ``dict.duckdb`` (RO) or local RO snapshot."""
     pinned = pinned_ids or set()
     ph, params = _group_placeholders(effective_groups)
     catalog_path = get_duckdb_catalog_path()
 
-    # Check if external shared dict.duckdb from datadictionnary exists and has tables_metadata.
     if Path(catalog_path).exists():
         try:
-            # Open read_only=True so the portal never contends for write locks on the companion DB.
             ro_conn = duckdb.connect(catalog_path, read_only=True)
             try:
                 has_tbl = ro_conn.execute(
@@ -94,54 +86,57 @@ def _query_local_uc_tables(
         except Exception as exc:
             logger.warning("Shared dict.duckdb lookup failed (%s); falling back to demo UC tables.", exc)
 
-    conn = get_connection()
-    q_filter = ""
-    q_params = list(params)
+    caller = {g for g in effective_groups if g} | {"SELECT_ALL_USERS"}
+    allowed_names = {
+        str(p.get("table_full_name") or "")
+        for p in read_ro_table("demo_uc_permissions")
+        if str(p.get("principal") or "") in caller
+    }
+    if not allowed_names:
+        return []
+
+    cols_by_table: dict[str, list[dict[str, Any]]] = {}
     if search_query:
-        like = f"%{search_query.lower()}%"
-        q_filter = (
-            "AND (LOWER(t.full_name) LIKE ? OR LOWER(t.table_description) LIKE ? "
-            "OR LOWER(t.domain) LIKE ? OR EXISTS ("
-            "  SELECT 1 FROM user_data.demo_uc_columns c "
-            "  WHERE c.table_full_name = t.full_name "
-            "    AND (LOWER(c.column_name) LIKE ? OR LOWER(c.description) LIKE ?)"
-            "))"
+        for c in read_ro_table("demo_uc_columns"):
+            cols_by_table.setdefault(str(c.get("table_full_name") or ""), []).append(c)
+
+    needle = search_query.lower() if search_query else ""
+    results: list[dict[str, Any]] = []
+    for t in read_ro_table("demo_uc_tables"):
+        fn = str(t.get("full_name") or "")
+        if fn not in allowed_names:
+            continue
+        if needle:
+            in_table = (
+                needle in fn.lower()
+                or needle in str(t.get("table_description") or "").lower()
+                or needle in str(t.get("domain") or "").lower()
+            )
+            in_cols = any(
+                needle in str(c.get("column_name") or "").lower()
+                or needle in str(c.get("description") or "").lower()
+                for c in cols_by_table.get(fn, [])
+            )
+            if not (in_table or in_cols):
+                continue
+        results.append(
+            {
+                "full_name": fn,
+                "catalog_name": str(t.get("catalog_name") or ""),
+                "schema_name": str(t.get("schema_name") or ""),
+                "table_name": str(t.get("table_name") or ""),
+                "table_description": str(t.get("table_description") or ""),
+                "table_type": str(t.get("table_type") or "TABLE"),
+                "dq_score": str(t.get("dq_score") or ""),
+                "dq_status": str(t.get("dq_status") or ""),
+                "steward_email": str(t.get("steward_email") or ""),
+                "domain": str(t.get("domain") or ""),
+                "updated_at": t.get("updated_at"),
+                "is_pinned": fn in pinned,
+            }
         )
-        q_params.extend([like, like, like, like, like])
-
-    with _DB_LOCK:
-        rows = conn.execute(
-            f"""
-            SELECT DISTINCT
-                t.full_name, t.catalog_name, t.schema_name, t.table_name,
-                t.table_description, t.table_type, t.dq_score, t.dq_status,
-                t.steward_email, t.domain, t.updated_at
-            FROM user_data.demo_uc_tables t
-            JOIN user_data.demo_uc_permissions p ON t.full_name = p.table_full_name
-            WHERE (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS')
-              {q_filter}
-            ORDER BY t.full_name
-            """,
-            q_params,
-        ).fetchall()
-
-    return [
-        {
-            "full_name": r[0],
-            "catalog_name": r[1],
-            "schema_name": r[2],
-            "table_name": r[3],
-            "table_description": r[4],
-            "table_type": r[5],
-            "dq_score": r[6],
-            "dq_status": r[7],
-            "steward_email": r[8],
-            "domain": r[9],
-            "updated_at": r[10],
-            "is_pinned": r[0] in pinned,
-        }
-        for r in rows
-    ]
+    results.sort(key=lambda r: r["full_name"])
+    return results
 
 
 async def list_authorized_tables(
@@ -150,15 +145,9 @@ async def list_authorized_tables(
     is_simulating: bool = False,
     pinned_ids: Optional[set[str]] = None,
 ) -> list[dict[str, Any]] | None:
-    """List authorized Unity Catalog tables from ``dd-api`` when online, else local DuckDB.
-
-    Returns None when the configured API is required and no authorized response is available.
-    The admin simulator bypasses the API to avoid using the admin's original token.
-    """
+    """List authorized Unity Catalog tables from ``dd-api`` when online, else local RO DuckDB."""
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
-    # Note: when admin is simulating another group set, use local push-down query so
-    # effective_groups accurately reflects simulated groups rather than raw token claims.
     if dd_api and bearer_token and not is_simulating:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
@@ -188,7 +177,7 @@ async def search_tables(
     is_simulating: bool = False,
     pinned_ids: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
-    """Search authorized Unity Catalog tables via ``dd-api`` or local DuckDB fallback."""
+    """Search authorized Unity Catalog tables via ``dd-api`` or local RO DuckDB fallback."""
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
@@ -234,11 +223,7 @@ async def get_table_detail(
     bearer_token: Optional[str] = None,
     is_simulating: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Fetch column-level detail and Data Dictionary deep link for a 3-part table name.
-
-    Returns ``None`` if ``full_name`` is malformed, does not exist, or is not authorized
-    for ``effective_groups``.
-    """
+    """Fetch column-level detail and Data Dictionary deep link for a 3-part table name."""
     dd_api = get_dd_api_url()
     parts = full_name.split(".")
     if len(parts) != 3 or not all(is_valid_table_segment(p) for p in parts):
@@ -268,46 +253,41 @@ async def get_table_detail(
                 if resp.status_code == 404:
                     return None
         except Exception as exc:
-            logger.debug("dd-api detail unreachable (%s), using local DuckDB.", exc)
+            logger.debug("dd-api detail unreachable (%s), using local RO DuckDB.", exc)
 
     if dictionary_api_required():
         return None
-    ph, params = _group_placeholders(effective_groups)
-    conn = get_connection()
-    with _DB_LOCK:
-        row = conn.execute(
-            f"""
-            SELECT t.full_name, t.table_description, t.steward_email, t.domain, t.dq_score, t.dq_status
-            FROM user_data.demo_uc_tables t
-            JOIN user_data.demo_uc_permissions p ON t.full_name = p.table_full_name
-            WHERE t.full_name = ?
-              AND (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS')
-            LIMIT 1
-            """,
-            [full_name] + params,
-        ).fetchone()
-        if not row:
-            return None
-        cols = conn.execute(
-            """
-            SELECT column_name, data_type, description
-            FROM user_data.demo_uc_columns
-            WHERE table_full_name = ?
-            ORDER BY column_name
-            """,
-            [full_name],
-        ).fetchall()
+
+    caller = {g for g in effective_groups if g} | {"SELECT_ALL_USERS"}
+    has_perm = any(
+        p.get("table_full_name") == full_name and str(p.get("principal") or "") in caller
+        for p in read_ro_table("demo_uc_permissions")
+    )
+    if not has_perm:
+        return None
+
+    table_row = next((t for t in read_ro_table("demo_uc_tables") if t.get("full_name") == full_name), None)
+    if not table_row:
+        return None
+
+    cols = [
+        {
+            "column_name": str(c["column_name"]),
+            "data_type": str(c["data_type"]),
+            "description": c.get("description"),
+        }
+        for c in read_ro_table("demo_uc_columns")
+        if c.get("table_full_name") == full_name
+    ]
+    cols.sort(key=lambda c: c["column_name"])
 
     return {
-        "full_name": row[0],
-        "description": row[1],
-        "steward_email": row[2],
-        "domain": row[3],
-        "dq_score": row[4],
-        "dq_status": row[5],
-        "columns": [
-            {"column_name": c[0], "data_type": c[1], "description": c[2]}
-            for c in cols
-        ],
+        "full_name": str(table_row["full_name"]),
+        "description": table_row.get("table_description"),
+        "steward_email": table_row.get("steward_email"),
+        "domain": table_row.get("domain"),
+        "dq_score": table_row.get("dq_score"),
+        "dq_status": table_row.get("dq_status"),
+        "columns": cols,
         "dd_app_link": dd_link,
     }

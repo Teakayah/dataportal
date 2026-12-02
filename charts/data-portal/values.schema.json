@@ -1,0 +1,178 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Data Portal Helm Chart Values Schema",
+  "type": "object",
+  "required": ["platform-app", "api"],
+  "not": {
+    "required": ["envFrom"]
+  },
+  "properties": {
+    "platform-app": {
+      "type": "object",
+      "required": [
+        "environment",
+        "securityContext",
+        "auth",
+        "redis",
+        "syncWorker",
+        "ingress"
+      ],
+      "not": {
+        "required": ["envFrom"]
+      },
+      "properties": {
+        "environment": {
+          "type": "string",
+          "enum": ["development", "staging", "production"]
+        },
+        "auth": {
+          "type": "object",
+          "required": ["enableMockAuth"],
+          "properties": {
+            "enableMockAuth": { "type": "boolean" },
+            "tenantId": { "type": "string" },
+            "clientId": { "type": "string" },
+            "apiAudience": { "type": "string" }
+          }
+        },
+        "securityContext": {
+          "type": "object",
+          "required": [
+            "runAsNonRoot",
+            "runAsUser",
+            "allowPrivilegeEscalation",
+            "readOnlyRootFilesystem",
+            "capabilities"
+          ],
+          "properties": {
+            "runAsNonRoot": { "const": true },
+            "runAsUser": { "type": "integer", "minimum": 1000 },
+            "runAsGroup": { "type": "integer", "minimum": 1000 },
+            "fsGroup": { "type": "integer", "minimum": 1000 },
+            "allowPrivilegeEscalation": { "const": false },
+            "readOnlyRootFilesystem": { "const": true },
+            "capabilities": {
+              "type": "object",
+              "required": ["drop"],
+              "properties": {
+                "drop": {
+                  "type": "array",
+                  "contains": { "const": "ALL" }
+                }
+              }
+            }
+          }
+        },
+        "redis": {
+          "type": "object",
+          "required": ["tls", "auth", "persistence", "urlSecret"],
+          "properties": {
+            "urlSecret": {
+              "type": "object",
+              "required": ["name", "key"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "key": { "type": "string", "minLength": 1 }
+              }
+            },
+            "tls": {
+              "type": "object",
+              "required": ["enabled"],
+              "properties": {
+                "enabled": { "type": "boolean" }
+              }
+            },
+            "auth": {
+              "type": "object",
+              "required": ["enabled", "existingSecret", "existingSecretKey"],
+              "properties": {
+                "enabled": { "const": true },
+                "existingSecret": { "type": "string", "minLength": 1 },
+                "existingSecretKey": { "type": "string", "minLength": 1 }
+              }
+            },
+            "persistence": {
+              "type": "object",
+              "required": ["appendonly"],
+              "properties": {
+                "appendonly": { "const": true },
+                "size": { "type": "string" }
+              }
+            }
+          }
+        },
+        "syncWorker": {
+          "type": "object",
+          "required": ["enabled", "replicas"],
+          "not": {
+            "required": ["envFrom"]
+          },
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "replicas": { "type": "integer", "const": 1 }
+          }
+        },
+        "ingress": {
+          "type": "object",
+          "required": ["stickySession"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "stickySession": {
+              "type": "object",
+              "required": ["enabled"],
+              "properties": {
+                "enabled": { "const": true },
+                "cookieName": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "environment": { "enum": ["staging", "production"] }
+            },
+            "required": ["environment"]
+          },
+          "then": {
+            "properties": {
+              "auth": {
+                "properties": {
+                  "enableMockAuth": { "const": false }
+                }
+              },
+              "redis": {
+                "properties": {
+                  "tls": {
+                    "properties": {
+                      "enabled": { "const": true }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "api": {
+      "type": "object",
+      "required": ["port", "hpa"],
+      "properties": {
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "hpa": {
+          "type": "object",
+          "required": ["enabled", "minReplicas", "maxReplicas"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "minReplicas": { "type": "integer", "minimum": 1 },
+            "maxReplicas": { "type": "integer", "minimum": 1 },
+            "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 10, "maximum": 95 }
+          }
+        }
+      }
+    }
+  }
+}

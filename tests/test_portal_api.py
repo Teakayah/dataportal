@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from src.db import get_connection
+from src.db import read_table_merged
 
 
 def test_unified_search_and_zero_result_tracking(client):
@@ -129,8 +129,7 @@ def test_dashboards_workspace_filter_and_simulation_telemetry_suppression(client
     assert unauthorized_ws.json() == []
 
     # Admin actions under X-Simulate-Groups must not write telemetry events or recents
-    conn = get_connection()
-    events_before = conn.execute("SELECT COUNT(*) FROM user_data.portal_events").fetchone()[0]
+    events_before = len(read_table_merged("portal_events"))
     admin_headers = {"Authorization": "Bearer mock-admin"}
     boot_before = client.get("/api/v1/portal/bootstrap", headers=admin_headers).json()
     recents_before = {(r["asset_type"], r["asset_id"]) for r in boot_before["recent_items"]}
@@ -157,7 +156,7 @@ def test_dashboards_workspace_filter_and_simulation_telemetry_suppression(client
         == 200
     )
 
-    events_after = conn.execute("SELECT COUNT(*) FROM user_data.portal_events").fetchone()[0]
+    events_after = len(read_table_merged("portal_events"))
     assert events_after == events_before
 
     boot_after = client.get("/api/v1/portal/bootstrap", headers=admin_headers).json()

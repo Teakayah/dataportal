@@ -1,11 +1,11 @@
-"""Short-lived, single-use sign-in codes for the joint development demo."""
+"""Short-lived, single-use sign-in codes for the joint development demo (Redis-backed)."""
+from __future__ import annotations
 
 import hmac
+import json
 import os
-from pathlib import Path
 import secrets
-import time
-from threading import Lock
+from pathlib import Path
 from urllib.parse import urlencode
 
 from src.config import get_dd_app_url, is_mock_auth_enabled, platform_auth_enabled
@@ -14,10 +14,14 @@ HANDOFF_PATH = "/api/v1/auth/demo-handoff"
 SESSION_PREFIX = "demo-session-"
 SESSION_TTL = 3600
 _LIFETIME = 60
-_MAX_PENDING = 1024
-_pending: dict[str, tuple[float, str, str, str]] = {}
-_sessions: dict[str, tuple[float, str]] = {}
-_lock = Lock()
+_PENDING_PREFIX = "portal:demo_handoff:code:"
+_SESSION_PREFIX = "portal:demo_handoff:sess:"
+
+
+def _redis():
+    from src.db import get_runtime
+
+    return get_runtime().redis
 
 
 def get_handoff_secret() -> str:
@@ -51,55 +55,38 @@ def trusted_client(supplied_secret: str) -> bool:
 
 def create_session(persona: str) -> str:
     session = SESSION_PREFIX + secrets.token_urlsafe(32)
-    with _lock:
-        now = time.monotonic()
-        while _sessions:
-            oldest = next(iter(_sessions))
-            if _sessions[oldest][0] > now and len(_sessions) < _MAX_PENDING:
-                break
-            _sessions.pop(oldest)
-        _sessions[session] = (now + SESSION_TTL, persona)
+    _redis().set(f"{_SESSION_PREFIX}{session}", persona, ex=SESSION_TTL)
     return session
 
 
 def session_persona(session: str) -> str | None:
-    with _lock:
-        record = _sessions.get(session)
-        if record is None:
-            return None
-        expiry, persona = record
-        if time.monotonic() >= expiry:
-            _sessions.pop(session)
-            return None
-        return persona
+    if not session:
+        return None
+    return _redis().get(f"{_SESSION_PREFIX}{session}")
 
 
 def revoke_session(session: str) -> None:
-    with _lock:
-        _sessions.pop(session, None)
+    if session:
+        _redis().delete(f"{_SESSION_PREFIX}{session}")
 
 
 def issue(persona: str, table: str, session: str = "") -> str:
     code = secrets.token_urlsafe(32)
-    with _lock:
-        now = time.monotonic()
-        while _pending:
-            oldest = next(iter(_pending))
-            if _pending[oldest][0] > now and len(_pending) < _MAX_PENDING:
-                break
-            _pending.pop(oldest)
-        _pending[code] = (now + _LIFETIME, persona, table, session)
+    payload = json.dumps({"persona": persona, "table": table, "session": session})
+    _redis().set(f"{_PENDING_PREFIX}{code}", payload, ex=_LIFETIME)
     return code
 
 
 def redeem(code: str, supplied_secret: str) -> tuple[str, str, str] | None:
     if not trusted_client(supplied_secret):
         return None
-    with _lock:
-        record = _pending.pop(code, None)
-    if record is None:
+    raw = _redis().getdel(f"{_PENDING_PREFIX}{code}")
+    if not raw:
         return None
-    expiry, persona, table, session = record
-    if time.monotonic() >= expiry or (session and session_persona(session) != persona):
+    data = json.loads(raw)
+    persona = str(data["persona"])
+    table = str(data["table"])
+    session = str(data["session"])
+    if session and session_persona(session) != persona:
         return None
     return persona, table, session

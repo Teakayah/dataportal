@@ -1,4 +1,4 @@
-"""Utilization analytics, telemetry logging, and Databricks/DuckDB export sync."""
+"""Utilization analytics, telemetry logging, and Redis write-behind Databricks sync."""
 from __future__ import annotations
 
 import csv
@@ -8,7 +8,22 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from src.db import _DB_LOCK, _utc_iso, get_connection
+from src.db import (
+    _utc_iso,
+    get_pending_sync_depth,
+    read_table_merged,
+    write_upsert,
+)
+
+
+def _parse_ts(raw: Any) -> datetime:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    text = str(raw or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def record_event(
@@ -22,250 +37,229 @@ def record_event(
     query_text: Optional[str] = None,
     results_count: Optional[int] = None,
 ) -> str:
-    """Persist a portal telemetry event into ``user_data.portal_events``.
-
-    Returns:
-        Generated UUID string ``event_id`` for the recorded row.
-    """
-    conn = get_connection()
+    """Persist a portal telemetry event via Redis write-behind."""
     event_id = str(uuid.uuid4())
-    # DuckDB TIMESTAMP columns store naive UTC timestamps; strip tzinfo after converting to UTC.
-    ts = datetime.now(timezone.utc).replace(tzinfo=None)
-    with _DB_LOCK:
-        conn.execute(
-            """
-            INSERT INTO user_data.portal_events
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                event_id,
-                user_oid,
-                user_email,
-                department,
-                json.dumps(user_groups),
-                event_type,
-                asset_type,
-                asset_id,
-                query_text,
-                results_count,
-                ts,
-            ],
-        )
+    now_iso = _utc_iso()
+    write_upsert(
+        "portal_events",
+        {
+            "event_id": event_id,
+            "user_oid": user_oid,
+            "user_email": user_email,
+            "department": department,
+            "user_groups": json.dumps(user_groups),
+            "event_type": event_type,
+            "asset_type": asset_type,
+            "asset_id": asset_id,
+            "query_text": query_text,
+            "results_count": results_count,
+            "timestamp": now_iso,
+        },
+        actor=user_email,
+    )
     return event_id
 
 
 def get_utilization_insights(days: int = 30) -> dict[str, Any]:
-    """Compute portal adoption metrics, department breakdowns, top assets, and search gaps.
+    """Compute portal adoption metrics, department breakdowns, top assets, and search gaps."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    dau_cutoff = now - timedelta(days=1)
+    wau_cutoff = now - timedelta(days=7)
+    trend_cutoff = now - timedelta(days=14)
 
-    Args:
-        days: Rolling lookback window in days (1–365) for MAU, department stats, top assets,
-            and zero-result search queries. DAU/WAU always use 1-day/7-day windows, and
-            ``daily_trend`` covers the trailing 14 days.
+    all_events = read_table_merged("portal_events")
+    window_events: list[tuple[dict[str, Any], datetime]] = []
+    dau_users: set[str] = set()
+    wau_users: set[str] = set()
+    mau_users: set[str] = set()
 
-    Returns:
-        Dictionary containing ``window_days``, ``summary``, ``by_department``, ``top_assets``,
-        ``zero_result_queries``, and ``daily_trend``.
-    """
-    conn = get_connection()
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
-    dau_cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).replace(tzinfo=None)
-    wau_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).replace(tzinfo=None)
+    for ev in all_events:
+        try:
+            ts = _parse_ts(ev.get("timestamp"))
+        except Exception:
+            continue
+        uid = str(ev.get("user_oid") or "")
+        if ts >= dau_cutoff:
+            dau_users.add(uid)
+        if ts >= wau_cutoff:
+            wau_users.add(uid)
+        if ts >= cutoff:
+            mau_users.add(uid)
+            window_events.append((ev, ts))
 
-    with _DB_LOCK:
-        dau = conn.execute(
-            "SELECT COUNT(DISTINCT user_oid) FROM user_data.portal_events WHERE timestamp >= ?",
-            [dau_cutoff],
-        ).fetchone()[0]
-        wau = conn.execute(
-            "SELECT COUNT(DISTINCT user_oid) FROM user_data.portal_events WHERE timestamp >= ?",
-            [wau_cutoff],
-        ).fetchone()[0]
-        mau = conn.execute(
-            "SELECT COUNT(DISTINCT user_oid) FROM user_data.portal_events WHERE timestamp >= ?",
-            [cutoff],
-        ).fetchone()[0]
+    pbi_opens = 0
+    dd_handoffs = 0
+    total_searches = 0
+    zero_searches = 0
+    by_dept: dict[str, dict[str, Any]] = {}
+    asset_stats: dict[str, dict[str, Any]] = {}
+    zero_queries: dict[str, dict[str, Any]] = {}
 
-        counts = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_events,
-                SUM(CASE WHEN event_type IN ('dashboard_open', 'workspace_open') THEN 1 ELSE 0 END) AS pbi_opens,
-                SUM(CASE WHEN event_type = 'dictionary_handoff' THEN 1 ELSE 0 END) AS dd_handoffs,
-                SUM(CASE WHEN event_type = 'search' THEN 1 ELSE 0 END) AS total_searches,
-                SUM(CASE WHEN event_type = 'search' AND COALESCE(results_count, 0) = 0 THEN 1 ELSE 0 END) AS zero_searches
-            FROM user_data.portal_events
-            WHERE timestamp >= ?
-            """,
-            [cutoff],
-        ).fetchone()
+    dashboards_by_id = {str(d["dashboard_id"]): d for d in read_table_merged("portal_dashboards")}
+    workspaces_by_id = {str(w["workspace_id"]): w for w in read_table_merged("portal_workspaces")}
 
-        pending_reqs = conn.execute(
-            "SELECT COUNT(*) FROM user_data.access_requests WHERE status = 'pending'"
-        ).fetchone()[0]
+    for ev, ts in window_events:
+        et = str(ev.get("event_type") or "")
+        dept = str(ev.get("department") or "General")
+        uid = str(ev.get("user_oid") or "")
+        dept_bucket = by_dept.setdefault(
+            dept,
+            {"department": dept, "events": 0, "users": set(), "pbi_opens": 0, "dd_handoffs": 0},
+        )
+        dept_bucket["events"] += 1
+        dept_bucket["users"].add(uid)
 
-        dept_rows = conn.execute(
-            """
-            SELECT
-                department,
-                COUNT(*) AS events,
-                COUNT(DISTINCT user_oid) AS active_users,
-                SUM(CASE WHEN event_type IN ('dashboard_open', 'workspace_open') THEN 1 ELSE 0 END) AS pbi_opens,
-                SUM(CASE WHEN event_type = 'dictionary_handoff' THEN 1 ELSE 0 END) AS dd_handoffs
-            FROM user_data.portal_events
-            WHERE timestamp >= ?
-            GROUP BY department
-            ORDER BY events DESC
-            """,
-            [cutoff],
-        ).fetchall()
+        if et in ("dashboard_open", "workspace_open"):
+            pbi_opens += 1
+            dept_bucket["pbi_opens"] += 1
+        elif et == "dictionary_handoff":
+            dd_handoffs += 1
+            dept_bucket["dd_handoffs"] += 1
+        elif et == "search":
+            total_searches += 1
+            rc = int(ev.get("results_count") or 0)
+            if rc == 0:
+                zero_searches += 1
+                qt = ev.get("query_text")
+                if qt:
+                    qb = zero_queries.setdefault(
+                        str(qt),
+                        {"query": str(qt), "search_count": 0, "last_seen": ts, "department": dept},
+                    )
+                    qb["search_count"] += 1
+                    if ts > qb["last_seen"]:
+                        qb["last_seen"] = ts
 
-        top_assets_rows = conn.execute(
-            """
-            SELECT
-                e.asset_id,
-                COALESCE(d.name, w.name, e.asset_id) AS asset_name,
-                COALESCE(e.asset_type, 'dashboard') AS asset_type,
-                COALESCE(d.domain, w.domain, 'Unity Catalog') AS asset_domain,
-                COUNT(*) AS opens,
-                COUNT(DISTINCT e.user_oid) AS unique_users
-            FROM user_data.portal_events e
-            LEFT JOIN user_data.portal_dashboards d ON e.asset_id = d.dashboard_id
-            LEFT JOIN user_data.portal_workspaces w ON e.asset_id = w.workspace_id
-            WHERE e.timestamp >= ?
-              AND e.asset_id IS NOT NULL
-              AND e.event_type IN ('dashboard_open', 'workspace_open', 'dictionary_handoff')
-            GROUP BY 1, 2, 3, 4
-            ORDER BY opens DESC
-            LIMIT 10
-            """,
-            [cutoff],
-        ).fetchall()
+        aid = ev.get("asset_id")
+        if aid and et in ("dashboard_open", "workspace_open", "dictionary_handoff"):
+            aid_str = str(aid)
+            d_obj = dashboards_by_id.get(aid_str)
+            w_obj = workspaces_by_id.get(aid_str)
+            ab = asset_stats.setdefault(
+                aid_str,
+                {
+                    "asset_id": aid_str,
+                    "asset_name": str((d_obj or w_obj or {}).get("name") or aid_str),
+                    "asset_type": str(ev.get("asset_type") or "dashboard"),
+                    "domain": str((d_obj or w_obj or {}).get("domain") or "Unity Catalog"),
+                    "opens": 0,
+                    "users": set(),
+                },
+            )
+            ab["opens"] += 1
+            ab["users"].add(uid)
 
-        zero_rows = conn.execute(
-            """
-            SELECT
-                query_text,
-                COUNT(*) AS search_count,
-                MAX(timestamp) AS last_seen,
-                MIN(department) AS sample_department
-            FROM user_data.portal_events
-            WHERE timestamp >= ?
-              AND event_type = 'search'
-              AND COALESCE(results_count, 0) = 0
-              AND query_text IS NOT NULL
-            GROUP BY query_text
-            ORDER BY search_count DESC, last_seen DESC
-            LIMIT 15
-            """,
-            [cutoff],
-        ).fetchall()
+    daily_map: dict[str, dict[str, Any]] = {}
+    for ev in all_events:
+        try:
+            ts = _parse_ts(ev.get("timestamp"))
+        except Exception:
+            continue
+        if ts < trend_cutoff:
+            continue
+        day_str = ts.date().isoformat()
+        et = str(ev.get("event_type") or "")
+        db = daily_map.setdefault(day_str, {"day": day_str, "total_events": 0, "pbi_opens": 0, "dd_handoffs": 0})
+        db["total_events"] += 1
+        if et in ("dashboard_open", "workspace_open"):
+            db["pbi_opens"] += 1
+        elif et == "dictionary_handoff":
+            db["dd_handoffs"] += 1
 
-        daily_rows = conn.execute(
-            """
-            SELECT
-                CAST(DATE_TRUNC('day', timestamp) AS DATE) AS day,
-                COUNT(*) AS total_events,
-                SUM(CASE WHEN event_type IN ('dashboard_open', 'workspace_open') THEN 1 ELSE 0 END) AS pbi_opens,
-                SUM(CASE WHEN event_type = 'dictionary_handoff' THEN 1 ELSE 0 END) AS dd_handoffs
-            FROM user_data.portal_events
-            WHERE timestamp >= ?
-            GROUP BY day
-            ORDER BY day ASC
-            """,
-            [(datetime.now(timezone.utc) - timedelta(days=14)).replace(tzinfo=None)],
-        ).fetchall()
-
-        pending_sync_count = conn.execute(
-            "SELECT COUNT(*) FROM user_data.pending_sync WHERE status = 'pending' OR status = 'queued'"
-        ).fetchone()[0]
-
-    total_searches = int(counts[3] or 0)
-    zero_searches = int(counts[4] or 0)
+    pending_reqs = sum(1 for r in read_table_merged("access_requests") if r.get("status") == "pending")
+    pending_sync_count = get_pending_sync_depth()
     zero_rate = round((zero_searches / total_searches) * 100, 1) if total_searches else 0.0
+
+    dept_list = sorted(
+        (
+            {
+                "department": b["department"],
+                "events": b["events"],
+                "active_users": len(b["users"]),
+                "pbi_opens": b["pbi_opens"],
+                "dd_handoffs": b["dd_handoffs"],
+            }
+            for b in by_dept.values()
+        ),
+        key=lambda x: x["events"],
+        reverse=True,
+    )
+    top_assets = sorted(
+        (
+            {
+                "asset_id": a["asset_id"],
+                "asset_name": a["asset_name"],
+                "asset_type": a["asset_type"],
+                "domain": a["domain"],
+                "opens": a["opens"],
+                "unique_users": len(a["users"]),
+            }
+            for a in asset_stats.values()
+        ),
+        key=lambda x: x["opens"],
+        reverse=True,
+    )[:10]
+    zero_list = sorted(
+        (
+            {
+                "query": z["query"],
+                "search_count": z["search_count"],
+                "last_seen": z["last_seen"].isoformat(),
+                "department": z["department"],
+            }
+            for z in zero_queries.values()
+        ),
+        key=lambda x: (x["search_count"], x["last_seen"]),
+        reverse=True,
+    )[:15]
+    daily_trend = sorted(daily_map.values(), key=lambda x: x["day"])
 
     return {
         "window_days": days,
         "summary": {
-            "dau": int(dau or 0),
-            "wau": int(wau or 0),
-            "mau": int(mau or 0),
-            "total_events": int(counts[0] or 0),
-            "pbi_opens": int(counts[1] or 0),
-            "dictionary_handoffs": int(counts[2] or 0),
+            "dau": len(dau_users),
+            "wau": len(wau_users),
+            "mau": len(mau_users),
+            "total_events": len(window_events),
+            "pbi_opens": pbi_opens,
+            "dictionary_handoffs": dd_handoffs,
             "total_searches": total_searches,
             "zero_result_searches": zero_searches,
             "zero_result_rate_pct": zero_rate,
-            "pending_access_requests": int(pending_reqs or 0),
-            "pending_databricks_sync": int(pending_sync_count or 0),
+            "pending_access_requests": pending_reqs,
+            "pending_databricks_sync": pending_sync_count,
         },
-        "by_department": [
-            {
-                "department": r[0],
-                "events": int(r[1]),
-                "active_users": int(r[2]),
-                "pbi_opens": int(r[3]),
-                "dd_handoffs": int(r[4]),
-            }
-            for r in dept_rows
-        ],
-        "top_assets": [
-            {
-                "asset_id": r[0],
-                "asset_name": r[1],
-                "asset_type": r[2],
-                "domain": r[3],
-                "opens": int(r[4]),
-                "unique_users": int(r[5]),
-            }
-            for r in top_assets_rows
-        ],
-        "zero_result_queries": [
-            {
-                "query": r[0],
-                "search_count": int(r[1]),
-                "last_seen": str(r[2]),
-                "department": r[3],
-            }
-            for r in zero_rows
-        ],
-        "daily_trend": [
-            {
-                "day": str(r[0]),
-                "total_events": int(r[1]),
-                "pbi_opens": int(r[2]),
-                "dd_handoffs": int(r[3]),
-            }
-            for r in daily_rows
-        ],
+        "by_department": dept_list,
+        "top_assets": top_assets,
+        "zero_result_queries": zero_list,
+        "daily_trend": daily_trend,
     }
 
 
 def enqueue_databricks_utilization_sync(actor_email: str) -> dict[str, Any]:
-    """Queue current 30-day utilization snapshot into ``user_data.pending_sync`` for Databricks write-back.
-
-    Uses an outbox pattern so the portal remains responsive and resilient when Databricks SQL
-    warehouses are temporarily offline.
-    """
+    """Queue current 30-day utilization snapshot via Redis write-behind ``stream:pending_sync``."""
     insights = get_utilization_insights(days=30)
     sync_id = f"util-{uuid.uuid4().hex[:8]}"
     now_iso = _utc_iso()
-    conn = get_connection()
-    with _DB_LOCK:
-        conn.execute(
-            """
-            INSERT INTO user_data.pending_sync (sync_id, entity_type, entity_id, payload_json, status, created_at, created_by)
-            VALUES (?, 'portal_utilization_snapshot', ?, ?, 'pending', ?, ?)
-            """,
-            [sync_id, now_iso[:10], json.dumps(insights), now_iso, actor_email],
-        )
-        pending_total = conn.execute(
-            "SELECT COUNT(*) FROM user_data.pending_sync WHERE status IN ('pending', 'queued')"
-        ).fetchone()[0]
+    write_upsert(
+        "portal_utilization_snapshots",
+        {
+            "sync_id": sync_id,
+            "entity_type": "portal_utilization_snapshot",
+            "entity_id": now_iso[:10],
+            "payload_json": json.dumps(insights),
+            "status": "pending",
+            "created_at": now_iso,
+            "created_by": actor_email,
+        },
+        actor=actor_email,
+    )
     return {
         "sync_id": sync_id,
         "status": "pending",
         "queued_at": now_iso,
-        "pending_queue_depth": int(pending_total),
+        "pending_queue_depth": get_pending_sync_depth(),
         "target_table": "data_governance.dictionary_cache.portal_utilization_events",
     }
 
@@ -284,24 +278,35 @@ def _sanitize_csv_cell(value: Any) -> Any:
 
 
 def export_events_csv(days: int = 30) -> str:
-    """Serialize ``user_data.portal_events`` over the past ``days`` into an RFC 4180 CSV string."""
-    conn = get_connection()
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
-    with _DB_LOCK:
-        rows = conn.execute(
-            """
-            SELECT event_id, user_oid, user_email, department, event_type, asset_type, asset_id, query_text, results_count, timestamp
-            FROM user_data.portal_events
-            WHERE timestamp >= ?
-            ORDER BY timestamp DESC
-            """,
-            [cutoff],
-        ).fetchall()
+    """Serialize ``portal_events`` over the past ``days`` into an RFC 4180 CSV string."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    filtered: list[tuple[datetime, dict[str, Any]]] = []
+    for ev in read_table_merged("portal_events"):
+        try:
+            ts = _parse_ts(ev.get("timestamp"))
+        except Exception:
+            continue
+        if ts >= cutoff:
+            filtered.append((ts, ev))
+    filtered.sort(key=lambda pair: pair[0], reverse=True)
+
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
         ["event_id", "user_oid", "user_email", "department", "event_type", "asset_type", "asset_id", "query_text", "results_count", "timestamp"]
     )
-    for r in rows:
-        writer.writerow([_sanitize_csv_cell(col) for col in r])
+    for _ts, ev in filtered:
+        row = [
+            ev.get("event_id"),
+            ev.get("user_oid"),
+            ev.get("user_email"),
+            ev.get("department"),
+            ev.get("event_type"),
+            ev.get("asset_type"),
+            ev.get("asset_id"),
+            ev.get("query_text"),
+            ev.get("results_count"),
+            ev.get("timestamp"),
+        ]
+        writer.writerow([_sanitize_csv_cell(col) for col in row])
     return buf.getvalue()
