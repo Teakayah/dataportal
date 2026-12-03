@@ -51,17 +51,12 @@ def _query_local_uc_tables(
                         )
                         q_params.extend([like, like, like])
                     rows = ro_conn.execute(
-                        f"""
-                        SELECT DISTINCT
-                            m.full_name, m.catalog_name, m.schema_name, m.table_name,
-                            m.comment, m.table_type, m.updated_at
-                        FROM tables_metadata m
-                        JOIN permissions_cache p ON m.full_name = p.table_full_name
-                        WHERE (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS')
-                          {q_filter}
-                        ORDER BY m.full_name
-                        LIMIT 200
-                        """,
+                        # The permission filter uses placeholders; query text and groups are bound.
+                        f"SELECT DISTINCT m.full_name, m.catalog_name, m.schema_name, m.table_name, "  # nosec B608
+                        f"m.comment, m.table_type, m.updated_at FROM tables_metadata m "
+                        f"JOIN permissions_cache p ON m.full_name = p.table_full_name "
+                        f"WHERE (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS') "
+                        f"{q_filter} ORDER BY m.full_name LIMIT 200",
                         q_params,
                     ).fetchall()
                     return [

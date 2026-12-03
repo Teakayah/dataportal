@@ -628,7 +628,7 @@ def test_analytics_events_insights_outbox_and_csv(client):
 def test_demo_handoff_uses_signed_in_persona_and_rejects_replay(client, monkeypatch):
     secret = "test-key-" + "x" * 32
     monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", secret)
-    handoff = f"/api/v1/auth/demo-handoff?table=research_org.finance.encumbrances&persona=admin"
+    handoff = "/api/v1/auth/demo-handoff?table=research_org.finance.encumbrances&persona=admin"
     assert client.get(handoff, follow_redirects=False).status_code == 401
 
     login = client.post("/api/v1/auth/mock-login", json={"persona": "finance"})
@@ -1603,3 +1603,28 @@ def test_preferences_events_assistant_guards_and_dynamic_announcements(client, m
     listed = client.get("/api/v1/admin/announcements", headers=admin_headers)
     assert listed.status_code == 200
     assert any(a["announcement_id"] == ann_id for a in listed.json())
+
+
+def test_joint_browser_login_uses_a_cookie_and_resumes_dictionary_link(client, monkeypatch):
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", "fixture-" * 8)
+    table = "research_org.finance.encumbrances"
+    form = {"persona": "finance", "open_dictionary": "1", "table": table}
+    denied = client.post("/api/v1/auth/demo-browser-login", data=form, headers={"Origin": "https://other.invalid"})
+    assert denied.status_code == 403
+
+    logged_in = client.post(
+        "/api/v1/auth/demo-browser-login",
+        data=form,
+        headers={"Origin": "http://localhost:8000"},
+        follow_redirects=False,
+    )
+    assert logged_in.status_code == 303
+    assert logged_in.headers["location"] == f"/api/v1/auth/demo-handoff?table={table}"
+    assert "HttpOnly" in logged_in.headers["set-cookie"]
+    assert client.get("/api/v1/auth/me").json()["email"] == "finance.user@research-org.ca"
+    handoff = client.get(logged_in.headers["location"], follow_redirects=False)
+    assert handoff.status_code == 303
+    assert "demo_handoff=" in handoff.headers["location"]
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert client.post("/api/v1/auth/demo-browser-login", data=form, follow_redirects=False).status_code == 404

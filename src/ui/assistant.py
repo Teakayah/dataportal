@@ -5,6 +5,7 @@ import streamlit as st
 
 from src.auth import AuthenticatedUser
 from src.services.assistant import answer_where_to_find
+from src.platform_auth import dictionary_access_token
 from src.ui.i18n import format_domain, t
 from src.ui.state import log_ui_event, run_async
 
@@ -54,7 +55,7 @@ def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
                         question=question.strip(),
                         effective_groups=user.effective_groups,
                         domain=domain or None,
-                        bearer_token=user.raw_token,
+                        bearer_token=run_async(dictionary_access_token(user)),
                         is_simulating=user.is_simulating,
                     )
                 )

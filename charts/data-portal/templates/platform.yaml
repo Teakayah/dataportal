@@ -3,6 +3,33 @@
 {{- $apiExtraPaths := list (dict "path" "/api" "pathType" "Prefix" "backend" (dict "service" (dict "name" (printf "%s-api" $fullname) "port" (dict "number" (int .Values.api.port))))) -}}
 {{- $ui := merge (dict "component" "app" "port" 8501 "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health" "command" (list "streamlit" "run" "app.py" "--server.port=8501" "--server.address=0.0.0.0" "--server.headless=true")) $app -}}
 {{- $uiIngress := merge (dict "extraIngressPaths" $apiExtraPaths) $ui -}}
+{{- $apiSvcValues := merge (dict "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.api.port "targetPort" .Values.api.port)) $app.Values -}}
+{{- $apiCtx := merge (dict "component" "api" "port" .Values.api.port "livenessPath" "/health/live" "readinessPath" "/health/ready" "allowedIngressComponents" (list "app") "Values" $apiSvcValues "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%v" .Values.api.port))) $app -}}
+{{- $apiHpaValues := merge (dict "hpa" .Values.api.hpa) $app.Values -}}
+{{- $apiHpaCtx := merge (dict "component" "api" "Values" $apiHpaValues) $app -}}
+{{- $worker := merge (dict "component" "sync-worker" "image" $app.Values.image "denyIngress" true "command" (list "python" "-m" "src.sync_worker")) $app -}}
+{{- if .Values.demoPersonasConfigMap -}}
+  {{- if ne $app.Values.environment "development" -}}
+    {{- fail "demoPersonasConfigMap requires the development environment" -}}
+  {{- end -}}
+  {{- $volumes := list (dict "name" "demo-personas" "configMap" (dict "name" .Values.demoPersonasConfigMap)) -}}
+  {{- $mounts := list (dict "name" "demo-personas" "mountPath" "/app/demo" "readOnly" true) -}}
+  {{- range $ctx := list $ui $apiCtx -}}
+    {{- $_ := set $ctx "extraVolumes" $volumes -}}
+    {{- $_ := set $ctx "extraVolumeMounts" $mounts -}}
+  {{- end -}}
+{{- end -}}
+{{- $workerValues := deepCopy $app.Values -}}
+{{- $_ := set $workerValues "auth" (dict "enableMockAuth" false) -}}
+{{- $_ := set $workerValues "secrets" (dict) -}}
+{{- if ne $app.Values.environment "development" -}}
+  {{- $_ := set $workerValues.config "DATABRICKS_CATALOG" .Values.warehouseSync.catalog -}}
+  {{- $_ := set $workerValues.config "DATABRICKS_SCHEMA" .Values.warehouseSync.schema -}}
+  {{- $_ := set $workerValues.config "DATABRICKS_SERVER_HOSTNAME" .Values.warehouseSync.hostname -}}
+  {{- $_ := set $workerValues.config "DATABRICKS_HTTP_PATH" .Values.warehouseSync.httpPath -}}
+  {{- $_ := set $workerValues.secrets "DATABRICKS_TOKEN" .Values.warehouseSync.tokenSecret -}}
+{{- end -}}
+{{- $_ := set $worker "Values" $workerValues -}}
 {{ include "platform-app.deployment" $ui }}
 ---
 {{ include "platform-app.service" $ui }}
@@ -11,7 +38,7 @@
 ---
 {{ include "platform-app.networkpolicy" $app }}
 ---
-{{ include "platform-app.pdb" $app }}
+{{ include "platform-app.pdb" $ui }}
 ---
 {{ include "platform-app.pvc" $app }}
 ---
@@ -19,19 +46,14 @@
 ---
 {{ include "platform-app.serviceaccount" $app }}
 ---
-{{- $apiSvcValues := merge (dict "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.api.port "targetPort" .Values.api.port)) $app.Values -}}
-{{- $apiCtx := merge (dict "component" "api" "port" .Values.api.port "livenessPath" "/health/live" "readinessPath" "/health/ready" "allowedIngressComponents" (list "app") "Values" $apiSvcValues "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%v" .Values.api.port))) $app -}}
 {{ include "platform-app.deployment" $apiCtx }}
 ---
 {{ include "platform-app.networkpolicy" $apiCtx }}
 ---
 {{ include "platform-app.service" $apiCtx }}
 ---
-{{- $apiHpaValues := merge (dict "hpa" .Values.api.hpa) $app.Values -}}
-{{- $apiHpaCtx := merge (dict "component" "api" "Values" $apiHpaValues) $app -}}
 {{ include "platform-app.hpa" $apiHpaCtx }}
 ---
-{{- $worker := merge (dict "component" "sync-worker" "denyIngress" true "command" (list "python" "-m" "src.sync_worker")) $app -}}
 {{ include "platform-app.deployment" $worker }}
 ---
 {{ include "platform-app.networkpolicy" $worker }}

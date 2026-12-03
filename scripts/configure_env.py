@@ -196,8 +196,6 @@ def render_env_file(cfg: dict[str, Any]) -> str:
 
 def build_helm_values(cfg: dict[str, Any]) -> dict[str, Any]:
     """Build a ``charts/data-portal`` Helm values override mapping compliant with ``platform-app``."""
-    app = _as_dict(cfg, "app")
-    auth = _as_dict(cfg, "auth")
     redis = _as_dict(cfg, "redis")
     helm = _as_dict(cfg, "helm")
     env_map = build_env_map(cfg)
@@ -205,7 +203,7 @@ def build_helm_values(cfg: dict[str, Any]) -> dict[str, Any]:
     env = env_map["ENVIRONMENT"] if env_map["ENVIRONMENT"] in {"development", "staging", "production"} else "production"
     mock_auth = env == "development" and env_map["ENABLE_MOCK_AUTH"] == "true"
     host = _clean_str(helm.get("ingress_host", "datadictionary.internal")) or "datadictionary.internal"
-    repo = _clean_str(helm.get("image_repository", "ghcr.io/org/data-portal")) or "ghcr.io/org/data-portal"
+    repo = _clean_str(helm.get("image_repository", "ghcr.io/teakayah/dataportal")) or "ghcr.io/teakayah/dataportal"
     tag = _clean_str(helm.get("image_tag", "latest")) or "latest"
 
     return {

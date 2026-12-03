@@ -11,6 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from fastapi import HTTPException, status
 from platform_core.admin import AdminAuditStore, IdempotencyGuard
+from platform_core.config import ConfigError
 from platform_core.db import ReadOnlyDuckDBManager, build_snapshot_db
 from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore
 from platform_core.preferences import THEME_PREFERENCES_TABLE
@@ -19,6 +20,7 @@ from platform_core.sync_worker import (
     DatabricksSQLWarehouseSink,
     InMemoryWarehouseSink,
     PlatformSyncWorker,
+    RedisDemoWarehouseSink,
     WarehouseSink,
 )
 from platform_ui.tokens import DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
@@ -61,6 +63,7 @@ DEMO_UC_TABLES: tuple[str, ...] = (
 )
 
 ALL_SNAPSHOT_TABLES: tuple[str, ...] = tuple(PORTAL_DURABLE_TABLES.keys()) + DEMO_UC_TABLES
+OUTBOX_STREAM = "portal:stream:pending_sync"
 
 _RUNTIME_LOCK = threading.RLock()
 _RUNTIME: Optional["PortalStorageRuntime"] = None
@@ -748,23 +751,35 @@ class PortalStorageRuntime:
     redis: RedisClient
     outbox: WriteBehindStore
     ro_db: ReadOnlyDuckDBManager
-    sink: WarehouseSink
-    sync_worker: PlatformSyncWorker
+    sink: WarehouseSink | None
+    sync_worker: PlatformSyncWorker | None
     idempotency: IdempotencyGuard
     audit_store: AdminAuditStore
 
 
-def _build_warehouse_sink(seed_tables: Mapping[str, Sequence[Mapping[str, Any]]]) -> WarehouseSink:
+def _build_warehouse_sink(rt: PortalStorageRuntime) -> WarehouseSink:
     dbx = get_databricks_warehouse_config()
     if dbx["server_hostname"] and dbx["http_path"] and dbx["access_token"]:
         return DatabricksSQLWarehouseSink(
             server_hostname=dbx["server_hostname"],
             http_path=dbx["http_path"],
             access_token=dbx["access_token"],
-            catalog=dbx["catalog"] or "data_governance",
-            schema=dbx["schema"] or "portal",
+            catalog=dbx["catalog"],
+            schema=dbx["schema"],
         )
-    return InMemoryWarehouseSink(initial_tables=seed_tables)
+    if get_environment() != "development":
+        raise ConfigError("Portal sync requires a configured Databricks warehouse and credential.")
+    sink = RedisDemoWarehouseSink(rt.redis, key_prefix="portal:demo-warehouse", tables=ALL_SNAPSHOT_TABLES)
+    seed_key = "portal:demo-warehouse:initialized"
+    if not rt.redis.get(seed_key):
+        # The singleton worker seeds the demo warehouse before consuming its first event.
+        with rt.redis.pipeline() as pipe:
+            for table, rows in _build_seed_tables(include_demo=is_demo_mode()).items():
+                if rows:
+                    pipe.hset(f"portal:demo-warehouse:{table}", mapping={str(next(iter(row.values()))): json.dumps(row) for row in rows})
+            pipe.set(seed_key, "1")
+            pipe.execute()
+    return sink
 
 
 def get_runtime(snapshot_path_override: Optional[str] = None) -> PortalStorageRuntime:
@@ -783,19 +798,15 @@ def get_runtime(snapshot_path_override: Optional[str] = None) -> PortalStorageRu
         allow_mem = True if get_environment() == "development" and not redis_url else None
         redis_client = get_redis_client(redis_url, allow_in_memory_fallback=allow_mem)
 
-        seed_tables = _build_seed_tables(include_demo=is_demo_mode())
-        if not target_path.exists():
+        local_fixture = isinstance(redis_client, InMemoryRedisClient) and get_environment() == "development"
+        seed_tables = _build_seed_tables(include_demo=is_demo_mode()) if local_fixture else {}
+        if local_fixture and not target_path.exists():
             build_snapshot_db(target_path, seed_tables, _utc_iso(), generation=0)
 
-        ro_db = ReadOnlyDuckDBManager(target_path)
-        outbox = WriteBehindStore(redis_client, overlay_prefix="portal_overlay")
-        sink = _build_warehouse_sink(seed_tables)
-        sync_worker = PlatformSyncWorker(
-            redis_client=redis_client,
-            sink=sink,
-            outbox=outbox,
-            consumer_name="portal-sync-worker-1",
-        )
+        ro_db = ReadOnlyDuckDBManager(target_path if target_path.is_file() else None)
+        outbox = WriteBehindStore(redis_client, stream_name=OUTBOX_STREAM, overlay_prefix="portal:overlay", epoch_key="portal:cache_epoch")
+        sink = InMemoryWarehouseSink(initial_tables=seed_tables) if local_fixture else None
+        sync_worker = _sync_worker(redis_client, outbox, sink) if sink is not None else None
         idempotency = IdempotencyGuard(redis_client, key_prefix="portal:idemp")
         audit_store = AdminAuditStore(outbox, db_manager=ro_db, table_name="admin_audit_log")
         _RUNTIME = PortalStorageRuntime(
@@ -809,6 +820,13 @@ def get_runtime(snapshot_path_override: Optional[str] = None) -> PortalStorageRu
             audit_store=audit_store,
         )
         return _RUNTIME
+
+
+def _sync_worker(redis: RedisClient, outbox: WriteBehindStore, sink: WarehouseSink) -> PlatformSyncWorker:
+    return PlatformSyncWorker(
+        redis_client=redis, outbox=outbox, sink=sink, stream_name=outbox.stream_name,
+        dlq_stream=f"{outbox.stream_name}:dlq", group_name="portal-sync-workers", consumer_name="portal-sync-worker-1",
+    )
 
 
 def reset_connections() -> None:
@@ -825,6 +843,8 @@ def check_readiness() -> bool:
     rt = get_runtime()
     if not rt.redis.ping():
         raise RuntimeError("Redis ping failed")
+    if rt.ro_db.snapshot_path is None and rt.snapshot_path.is_file():
+        rt.ro_db.swap_snapshot(rt.snapshot_path)
     rows = rt.ro_db.query("SELECT 1")
     if not rows or rows[0][0] != 1:
         raise RuntimeError("Read-only DuckDB readiness probe failed")
@@ -899,26 +919,27 @@ def write_delete(
 def drain_and_rebuild_snapshot(
     snapshot_path: Optional[str | Path] = None,
     tables: Optional[Sequence[str]] = None,
+    *,
+    force_snapshot: bool = True,
 ) -> dict[str, Any]:
     """Drain ``stream:pending_sync`` to warehouse and rebuild/swap the RO DuckDB snapshot."""
     rt = get_runtime()
+    if rt.sync_worker is None:
+        rt.sink = _build_warehouse_sink(rt)
+        rt.sync_worker = _sync_worker(rt.redis, rt.outbox, rt.sink)
     drain_res = rt.sync_worker.drain_once(count=500)
     target = Path(snapshot_path or rt.snapshot_path)
-    target_tables = list(tables or ALL_SNAPSHOT_TABLES)
-    # Ensure static demo UC tables stay in the snapshot if Sink lacks them
-    if isinstance(rt.sink, InMemoryWarehouseSink):
-        for tbl in DEMO_UC_TABLES:
-            if tbl not in rt.sink.tables:
-                rt.sink.tables[tbl] = {}
+    result = {"acked": drain_res.acked, "retried": drain_res.retried, "dlq": drain_res.dlq}
+    if not force_snapshot and not drain_res.acked and target.is_file():
+        return {**result, "generation": None}
+    target_tables = list(tables or (ALL_SNAPSHOT_TABLES if get_environment() == "development" else tuple(PORTAL_DURABLE_TABLES)))
     rebuild_res = rt.sync_worker.rebuild_ro_snapshot(
         target,
         target_tables,
         duckdb_manager=rt.ro_db if target.resolve() == rt.snapshot_path else None,
     )
     return {
-        "acked": drain_res.acked,
-        "retried": drain_res.retried,
-        "dlq": drain_res.dlq,
+        **result,
         "snapshot_path": rebuild_res.snapshot_path,
         "generation": rebuild_res.generation,
         "watermark_iso": rebuild_res.watermark_iso,

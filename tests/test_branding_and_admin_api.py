@@ -6,7 +6,6 @@ import time
 import uuid
 from unittest.mock import AsyncMock
 
-import httpx
 import jwt
 
 from src import auth

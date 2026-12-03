@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 from streamlit.testing.v1 import AppTest
 
 from platform_ui.theme import DEFAULT_BRAND_PROFILE, build_theme_css

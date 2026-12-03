@@ -16,6 +16,7 @@ from src.db import (
     upsert_preference,
 )
 from src.services.dd_client import get_table_detail
+from src.platform_auth import dictionary_access_token
 from src.ui.i18n import format_domain, t
 from src.ui.state import log_ui_event, run_async
 
@@ -25,7 +26,7 @@ def _render_table_detail_panel(user: AuthenticatedUser, table_name: str, *, loca
         get_table_detail(
             table_name,
             user.effective_groups,
-            bearer_token=user.raw_token,
+            bearer_token=run_async(dictionary_access_token(user)),
             is_simulating=user.is_simulating,
         )
     )

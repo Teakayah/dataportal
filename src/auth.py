@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import httpx
-import jwt
 from fastapi import Header, HTTPException, Request, status
 from platform_core.auth import (
     MOCK_PERSONAS as PLATFORM_MOCK_PERSONAS,

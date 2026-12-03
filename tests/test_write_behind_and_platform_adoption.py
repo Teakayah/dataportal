@@ -137,6 +137,7 @@ def test_sync_worker_dlq_on_failing_warehouse_sink(client: TestClient):
         redis_client=rt.redis,
         sink=_FailingSink(),
         outbox=rt.outbox,
+        stream_name=rt.outbox.stream_name,
         consumer_name="dlq-test-worker",
         max_attempts=1,
     )
@@ -210,7 +211,7 @@ def test_sync_worker_main_loop_signal_and_error_recovery(client: TestClient, mon
 
     calls = 0
 
-    def _mock_run_once():
+    def _mock_run_once(*, force_snapshot):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -226,7 +227,7 @@ def test_sync_worker_main_loop_signal_and_error_recovery(client: TestClient, mon
     monkeypatch.setenv("SYNC_WORKER_INTERVAL_SECONDS", "0.5")
     worker._STOP = False
     try:
-        rc = worker.main()
+        rc = worker.main([])
         assert rc == 0
         assert calls == 2
     finally:

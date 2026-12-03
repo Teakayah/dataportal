@@ -23,7 +23,7 @@ async def readiness() -> dict[str, str]:
     try:
         check_readiness()
     except Exception as exc:
-        logger.error("Readiness check failed: %s", exc)
+        logger.error("Readiness check failed (%s).", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Service not ready",

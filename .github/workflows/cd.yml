@@ -5,6 +5,10 @@ on:
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
+      deploy:
+        description: Apply the verified digest to the configured cluster
+        type: boolean
+        default: false
       deploy_environment:
         description: Target deployment environment
         required: false
@@ -21,16 +25,25 @@ permissions:
 
 jobs:
   helm-and-container-cd:
-    uses: org/data-platform-common/.github/workflows/reusable-helm-cd.yml@feat/common-platform
+    uses: Teakayah/data-platform-common/.github/workflows/reusable-helm-cd.yml@feat/common-platform
     with:
+      require-site-values: true
+      deployment-components: "api app sync-worker"
+      platform-common-repository: Teakayah/data-platform-common
+      platform-common-ref: feat/common-platform
       chart-path: "charts/data-portal"
       values-file: "values.yaml"
       values-prefix: "platform-app."
       dockerfile: "Dockerfile"
       context: "."
-      image-repository: ghcr.io/org/data-portal
+      image-repository: ${{ vars.PORTAL_IMAGE || 'ghcr.io/teakayah/dataportal' }}
       release-name: dd-portal
       namespace: data-dictionary
       environment: ${{ inputs.deploy_environment || 'staging' }}
-      deploy: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.deploy_environment == 'production' }}
-    secrets: inherit
+      deploy: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy }}
+    secrets:
+      PLATFORM_COMMON_TOKEN: ${{ secrets.PLATFORM_COMMON_TOKEN }}
+      REGISTRY_USERNAME: ${{ github.actor }}
+      REGISTRY_PASSWORD: ${{ secrets.GHCR_TOKEN }}
+      KUBECONFIG_B64: ${{ secrets.KUBE_CONFIG }}
+      HELM_SITE_VALUES_B64: ${{ secrets.HELM_SITE_VALUES_B64 }}

@@ -7,7 +7,7 @@ import secrets
 from typing import Optional
 from urllib.parse import urlencode, urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from platform_core.auth import AuthError, RedisMSALSessionManager, sanitize_return_to
 from pydantic import BaseModel, Field
@@ -23,6 +23,7 @@ from src.auth import (
     validate_token,
 )
 from src.config import (
+    get_allowed_origins,
     get_api_audience,
     get_client_id,
     get_client_secret,
@@ -297,6 +298,26 @@ async def mock_login(payload: MockLoginRequest, request: Request, response: Resp
         "token_type": "bearer",
         "user": user.to_profile(),
     }
+
+
+@router.post("/demo-browser-login", include_in_schema=False)
+async def demo_browser_login(
+    request: Request,
+    persona: str = Form(),
+    open_dictionary: str = Form(""),
+    table: str = Form("", max_length=255),
+):
+    """Sign in through Portal's Streamlit form and optionally resume a Dictionary link."""
+    if not demo_handoff.get_handoff_secret():
+        raise HTTPException(status_code=404)
+    if request.headers.get("origin") not in get_allowed_origins():
+        raise HTTPException(status_code=403, detail="Invalid sign-in origin.")
+    target = "/"
+    if open_dictionary == "1":
+        target = f"{demo_handoff.HANDOFF_PATH}?{urlencode({'table': table})}"
+    response = RedirectResponse(target, status_code=303, headers=_HANDOFF_HEADERS)
+    await mock_login(MockLoginRequest(persona=persona), request, response)
+    return response
 
 
 @router.post("/logout")

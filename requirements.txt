@@ -1,6 +1,6 @@
 # Production runtime dependencies aligned with data-platform-common constraints
-platform-core>=0.1.0
-platform-ui>=0.1.0
+platform-core[databricks]>=0.1.0,<1
+platform-ui>=0.1.0,<1
 streamlit>=1.58.0,<2
 redis>=5.3.1,<6
 msal>=1.37.0,<2

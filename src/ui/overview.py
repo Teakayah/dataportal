@@ -1,7 +1,6 @@
 """Overview view: KPIs, Reference Shelf, Recently Opened, Featured Dashboards, Announcements."""
 from __future__ import annotations
 
-from typing import Any
 
 import streamlit as st
 
@@ -17,6 +16,7 @@ from src.db import (
 )
 from src.services.dd_client import list_authorized_tables
 from src.services.demo_handoff import dictionary_handoff_url
+from src.platform_auth import dictionary_access_token
 from src.ui.i18n import (
     format_date_locale,
     format_department,
@@ -44,7 +44,7 @@ def render_overview(user: AuthenticatedUser, *, locale: str) -> None:
     tables = run_async(
         list_authorized_tables(
             groups,
-            bearer_token=user.raw_token,
+            bearer_token=run_async(dictionary_access_token(user)),
             is_simulating=user.is_simulating,
             pinned_ids=pinned_tbl,
         )

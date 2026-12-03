@@ -11,11 +11,16 @@ permissions:
 
 jobs:
   python-ci:
-    uses: org/data-platform-common/.github/workflows/reusable-python-ci.yml@feat/common-platform
+    uses: Teakayah/data-platform-common/.github/workflows/reusable-python-ci.yml@feat/common-platform
     with:
       python-version: "3.11"
       requirements-file: "requirements.txt"
+      requirements-dev-file: "requirements-dev.txt"
+      platform-common-repository: Teakayah/data-platform-common
+      platform-common-ref: feat/common-platform
       bandit-targets: "src app.py"
       locale-dir: "locale"
       pytest-args: "tests/ -q"
-      live-redis: false
+      live-redis: true
+    secrets:
+      PLATFORM_COMMON_TOKEN: ${{ secrets.PLATFORM_COMMON_TOKEN }}

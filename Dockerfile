@@ -18,12 +18,12 @@ RUN groupadd -g 10001 appgroup && \
     useradd -u 10001 -g 10001 -m -s /bin/false appuser
 
 COPY requirements.txt .
-RUN --mount=type=bind,from=platform_common,source=/packages/platform-core,target=/tmp/platform-core \
-    --mount=type=bind,from=platform_common,source=/packages/platform-ui,target=/tmp/platform-ui \
-    pip install --no-cache-dir /tmp/platform-core /tmp/platform-ui && \
-    grep -v -E '^(platform-core|platform-ui)' requirements.txt > /tmp/reqs.txt && \
-    pip install --no-cache-dir -r /tmp/reqs.txt && \
-    rm -f /tmp/reqs.txt
+COPY --from=platform_common /packages/platform-core /tmp/platform-core
+COPY --from=platform_common /packages/platform-ui /tmp/platform-ui
+COPY --from=platform_common /constraints/platform-constraints.txt /tmp/platform-constraints.txt
+RUN pip install --no-cache-dir -c /tmp/platform-constraints.txt -r requirements.txt \
+        /tmp/platform-core /tmp/platform-ui \
+    && rm -rf /tmp/platform-core /tmp/platform-ui /tmp/platform-constraints.txt
 
 COPY app.py .
 COPY src ./src
@@ -37,3 +37,6 @@ EXPOSE 8000 8501
 
 # Default command runs the stateless Portal API; Streamlit UI and Sync Worker override CMD in Helm/Compose.
 CMD ["sh", "-c", "exec uvicorn src.main:app --host 0.0.0.0 --port \"${PORT:-8000}\""]
+
+# Compatibility target used by the authentication pilot.
+FROM runtime AS platform-auth

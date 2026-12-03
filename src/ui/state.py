@@ -14,6 +14,7 @@ from src.config import get_admin_groups, get_tenant_id
 from src.db import get_runtime
 from src.platform_auth import browser_auth
 from src.services.analytics import record_event
+from src.services import demo_handoff
 from src.ui.i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES
 
 _T = TypeVar("_T")
@@ -117,6 +118,11 @@ def build_user_from_persona(persona_id: str) -> Optional[AuthenticatedUser]:
 
 def get_active_user() -> Optional[AuthenticatedUser]:
     """Return the signed-in ``AuthenticatedUser`` (or ``None`` if signed out)."""
+    if demo_handoff.get_handoff_secret():
+        sid = st.context.cookies.get("dd_portal_session", "")
+        persona = demo_handoff.session_persona(sid) if sid.startswith(demo_handoff.SESSION_PREFIX) else None
+        return build_user_from_persona(persona) if persona else None
+
     entra_dict = st.session_state.get("portal_entra_user")
     if isinstance(entra_dict, dict) and entra_dict.get("oid"):
         groups = list(entra_dict.get("groups") or [])
@@ -164,6 +170,10 @@ def get_active_user() -> Optional[AuthenticatedUser]:
 
 def sign_out_current_user() -> None:
     """Clear current user & simulation state and revoke any active ``BrowserAuth`` Redis session."""
+    if demo_handoff.get_handoff_secret():
+        sid = st.context.cookies.get("dd_portal_session", "")
+        if sid.startswith(demo_handoff.SESSION_PREFIX):
+            demo_handoff.revoke_session(sid)
     b_auth = browser_auth()
     if b_auth is not None:
         sid = ""

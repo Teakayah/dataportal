@@ -6,6 +6,8 @@ import streamlit as st
 from src.auth import AuthenticatedUser
 from src.db import get_user_preferences, list_authorized_dashboards, list_authorized_workspaces
 from src.services.dd_client import search_tables
+from src.platform_auth import dictionary_access_token
+from src.services.demo_handoff import dictionary_table_link
 from src.ui.i18n import format_domain, t
 from src.ui.state import log_ui_event, run_async
 
@@ -79,7 +81,7 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
         search_tables(
             stripped,
             groups,
-            bearer_token=user.raw_token,
+            bearer_token=run_async(dictionary_access_token(user)),
             is_simulating=user.is_simulating,
             pinned_ids=pinned_tbl,
         )
@@ -124,6 +126,10 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
             with st.container(border=True):
                 st.markdown(f"**`{tbl['full_name']}`** · {tbl.get('domain') or '—'} · DQ {tbl.get('dq_score') or '—'}")
                 st.write(tbl.get("table_description") or "")
+                st.link_button(
+                    t("overview.open_dictionary", locale=locale),
+                    dictionary_table_link(tbl["full_name"], is_simulating=user.is_simulating),
+                )
                 if st.button(t("search.definition_btn", locale=locale), key=f"srch_def_{tbl['full_name']}"):
                     st.session_state["portal_selected_table"] = tbl["full_name"]
                     st.session_state["portal_tab"] = "workspaces"

@@ -1,6 +1,7 @@
 """Shared Streamlit chrome: ``platform_ui`` header/footer/theme, sign-in, and Admin Role Simulator bar."""
 from __future__ import annotations
 
+from html import escape
 from typing import Any, Optional
 
 import streamlit as st
@@ -9,6 +10,7 @@ from platform_ui.chrome import render_footer, render_header, render_signin_view
 from src.auth import AuthenticatedUser, list_mock_personas
 from src.config import get_dd_app_url, is_mock_auth_enabled
 from src.db import list_all_known_groups
+from src.services.demo_handoff import get_handoff_secret
 from src.ui.i18n import format_department, t
 from src.ui.state import (
     get_locale,
@@ -85,6 +87,19 @@ def render_portal_signin(*, locale: str) -> None:
     st.caption(t("auth.eyebrow", locale=locale))
     st.title(t("auth.headline", locale=locale))
     st.write(t("auth.subcopy", locale=locale))
+
+    if get_handoff_secret():
+        st.html(
+            '<form method="post" action="/api/v1/auth/demo-browser-login">'
+            f'<input type="hidden" name="open_dictionary" value="{escape(st.query_params.get("open_dictionary", ""))}">'
+            f'<input type="hidden" name="table" value="{escape(st.query_params.get("table", "")[:255])}">'
+            + " ".join(
+                f'<button type="submit" name="persona" value="{escape(persona.id)}">{escape(persona.name)}</button>'
+                for persona in list_mock_personas()
+            )
+            + "</form>"
+        )
+        return
 
     personas_payload: list[dict[str, Any]] = []
     if is_mock_auth_enabled():

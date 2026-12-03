@@ -29,7 +29,7 @@ platform-app:
         - ALL
 
   image:
-    repository: ghcr.io/org/data-portal
+    repository: ghcr.io/teakayah/dataportal
     tag: "2.0.0"
     digest: ""
     pullPolicy: IfNotPresent
@@ -43,11 +43,11 @@ platform-app:
   ingress:
     enabled: true
     className: nginx
-    host: datadictionary.internal
+    host: dataportal.internal
     controllerNamespace: ingress-nginx
     tls:
       enabled: true
-      secretName: dd-tls-cert
+      secretName: portal-tls-cert
       clusterIssuer: letsencrypt-prod
     stickySession:
       enabled: true
@@ -106,24 +106,37 @@ platform-app:
   syncWorker:
     enabled: true
     replicas: 1
-    image:
-      repository: ghcr.io/org/data-portal
-      tag: "2.0.0"
-      digest: ""
-
   config:
     LOG_LEVEL: INFO
     AIRGAPPED_MODE: "true"
     DEMO_DATA: "false"
     PORTAL_SNAPSHOT_PATH: /var/data/snapshots/portal_snapshot.duckdb
     DUCKDB_CATALOG_PATH: /var/data/snapshots/dict.duckdb
-    DD_APP_URL: /dictionary
-    DD_API_URL: http://dd-api-service:8080
-    REDIRECT_URI: https://datadictionary.internal/api/v1/auth/callback
+    DD_APP_URL: https://datadictionary.internal
+    DD_API_URL: https://datadictionary.internal
+    REDIRECT_URI: https://dataportal.internal/api/v1/auth/callback
+    ALLOWED_ORIGINS: https://dataportal.internal
+    PLATFORM_AUTH_ENABLED: "true"
+    PLATFORM_AUTH_DICTIONARY_SCOPE: ""
+    PORTAL_API_URL: http://dd-portal-api:8000
     ADMIN_GROUPS: admin_group
     EDITOR_GROUPS: editor_group,finance_group,admin_group
 
-  secrets: {}
+  secrets:
+    CLIENT_SECRET:
+      name: portal-auth
+      key: CLIENT_SECRET
+
+warehouseSync:
+  catalog: ""
+  schema: ""
+  hostname: ""
+  httpPath: ""
+  tokenSecret:
+    name: portal-warehouse
+    key: DATABRICKS_TOKEN
+
+demoPersonasConfigMap: ""
 
 api:
   port: 8000
