@@ -431,8 +431,7 @@ def render_admin(user: AuthenticatedUser, *, locale: str) -> None:
         st.error(t("errors.http_403", locale=locale))
         return
 
-    st.caption(t("admin.eyebrow", locale=locale))
-    st.title(t("nav.admin", locale=locale))
+    st.title(t("nav.admin", locale=locale), anchor=False)
 
     available_subtabs: list[tuple[str, str]] = [
         ("insights", t("admin.insights_tab", locale=locale)),
@@ -447,9 +446,8 @@ def render_admin(user: AuthenticatedUser, *, locale: str) -> None:
     if cur_sub not in valid_ids:
         cur_sub = valid_ids[0]
 
-    scols = st.columns(len(available_subtabs))
-    for idx, (sid, slabel) in enumerate(available_subtabs):
-        with scols[idx]:
+    with st.container(key="portal_stewardship_nav", horizontal=True):
+        for sid, slabel in available_subtabs:
             if st.button(
                 slabel,
                 key=f"admin_subtab_{sid}",

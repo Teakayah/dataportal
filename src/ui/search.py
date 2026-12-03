@@ -14,40 +14,40 @@ from src.ui.state import log_ui_event, run_async
 
 def render_search(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Unified Search across Power BI + Data Dictionary."""
-    st.caption(t("search.eyebrow", locale=locale))
-    st.title(t("nav.search", locale=locale))
+    st.title(t("nav.search", locale=locale), anchor=False)
 
-    c1, c2 = st.columns([4, 2])
-    with c1:
-        query = st.text_input(
-            t("a11y.unified_search_label", locale=locale),
-            value=str(st.session_state.get("portal_search_query", "")),
-            placeholder=t("search.placeholder", locale=locale),
-            key="search_query_input",
-            label_visibility="collapsed",
-        )
-        st.session_state["portal_search_query"] = query
-    with c2:
-        scope = st.selectbox(
-            t("a11y.search_scope", locale=locale),
-            options=["all", "pbi", "tables"],
-            index=["all", "pbi", "tables"].index(st.session_state.get("portal_search_scope", "all")),
-            format_func=lambda s: {
-                "all": t("search.all", locale=locale),
-                "pbi": t("search.pbi_only", locale=locale),
-                "tables": t("search.tables_only", locale=locale),
-            }[s],
-            key="search_scope_select",
-            label_visibility="collapsed",
-        )
-        st.session_state["portal_search_scope"] = scope
+    with st.container(key="portal_search_filters"):
+        c1, c2 = st.columns([4, 2], vertical_alignment="bottom")
+        with c1:
+            query = st.text_input(
+                t("a11y.unified_search_label", locale=locale),
+                value=str(st.session_state.get("portal_search_query", "")),
+                placeholder=t("search.placeholder", locale=locale),
+                key="search_query_input",
+                label_visibility="collapsed",
+            )
+            st.session_state["portal_search_query"] = query
+        with c2:
+            scope = st.selectbox(
+                t("a11y.search_scope", locale=locale),
+                options=["all", "pbi", "tables"],
+                index=["all", "pbi", "tables"].index(st.session_state.get("portal_search_scope", "all")),
+                format_func=lambda s: {
+                    "all": t("search.all", locale=locale),
+                    "pbi": t("search.pbi_only", locale=locale),
+                    "tables": t("search.tables_only", locale=locale),
+                }[s],
+                key="search_scope_select",
+                label_visibility="collapsed",
+            )
+            st.session_state["portal_search_scope"] = scope
 
-    include_disc = st.toggle(
-        t("workspaces.show_discoverable", locale=locale),
-        value=bool(st.session_state.get("portal_include_discoverable", False)),
-        key="search_include_disc",
-    )
-    st.session_state["portal_include_discoverable"] = include_disc
+        include_disc = st.toggle(
+            t("workspaces.show_discoverable", locale=locale),
+            value=bool(st.session_state.get("portal_include_discoverable", False)),
+            key="search_include_disc",
+        )
+        st.session_state["portal_include_discoverable"] = include_disc
 
     stripped = query.strip()
     if not stripped:
@@ -102,13 +102,14 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
         return
 
     msg_key = "search.results_live_one" if total == 1 else "search.results_live_many"
-    st.success(t(msg_key, locale=locale, count=total, query=stripped))
+    st.caption(t(msg_key, locale=locale, count=total, query=stripped))
 
     if matched_db:
         st.subheader(t("search.dashboards_heading", locale=locale, count=len(matched_db)))
         for db in matched_db:
-            with st.container(border=True):
-                st.markdown(f"**{db['name']}** · {format_domain(db['domain'], locale=locale)}")
+            with st.container(key=f"portal_record_dashboard_{db['dashboard_id']}"):
+                st.caption(format_domain(db["domain"], locale=locale))
+                st.subheader(db["name"], anchor=False)
                 st.write(db["description"])
                 if db["has_access"] and db.get("embed_or_deep_url"):
                     st.link_button(t("workspaces.open_pbi", locale=locale), db["embed_or_deep_url"])
@@ -116,21 +117,25 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
     if matched_ws:
         st.subheader(t("search.workspaces_heading", locale=locale, count=len(matched_ws)))
         for ws in matched_ws:
-            with st.container(border=True):
-                st.markdown(f"**{ws['name']}** · {format_domain(ws['domain'], locale=locale)}")
+            with st.container(key=f"portal_record_workspace_{ws['workspace_id']}"):
+                st.caption(format_domain(ws["domain"], locale=locale))
+                st.subheader(ws["name"], anchor=False)
                 st.write(ws["description"])
 
     if matched_tbl:
         st.subheader(t("search.datasets_heading", locale=locale, count=len(matched_tbl)))
         for tbl in matched_tbl:
-            with st.container(border=True):
-                st.markdown(f"**`{tbl['full_name']}`** · {tbl.get('domain') or '—'} · DQ {tbl.get('dq_score') or '—'}")
+            with st.container(key=f"portal_record_table_{tbl['full_name']}"):
+                domain = format_domain(tbl.get("domain") or "—", locale=locale)
+                st.caption(f'{domain} · {t("search.col_quality", locale=locale)} {tbl.get("dq_score") or "—"}')
+                st.code(tbl["full_name"], language=None)
                 st.write(tbl.get("table_description") or "")
-                st.link_button(
-                    t("overview.open_dictionary", locale=locale),
-                    dictionary_table_link(tbl["full_name"], is_simulating=user.is_simulating),
-                )
-                if st.button(t("search.definition_btn", locale=locale), key=f"srch_def_{tbl['full_name']}"):
-                    st.session_state["portal_selected_table"] = tbl["full_name"]
-                    st.session_state["portal_tab"] = "workspaces"
-                    st.rerun()
+                with st.container(horizontal=True):
+                    st.link_button(
+                        t("overview.open_dictionary", locale=locale),
+                        dictionary_table_link(tbl["full_name"], is_simulating=user.is_simulating),
+                    )
+                    if st.button(t("search.definition_btn", locale=locale), key=f"srch_def_{tbl['full_name']}"):
+                        st.session_state["portal_selected_table"] = tbl["full_name"]
+                        st.session_state["portal_tab"] = "workspaces"
+                        st.rerun()

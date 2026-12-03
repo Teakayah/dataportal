@@ -10,7 +10,7 @@ from platform_ui.chrome import render_footer, render_header, render_signin_view
 from src.auth import AuthenticatedUser, list_mock_personas
 from src.config import get_dd_app_url, is_mock_auth_enabled
 from src.db import list_all_known_groups
-from src.services.demo_handoff import get_handoff_secret
+from src.services.demo_handoff import dictionary_handoff_url, get_handoff_secret
 from src.ui.i18n import format_department, t
 from src.ui.state import (
     get_locale,
@@ -53,10 +53,20 @@ def render_portal_header(
     def _on_sign_out() -> None:
         sign_out_current_user()
 
+    company_name = brand_profile.get("company_name")
+    app_title = t("app.title", locale=locale)
+    if company_name and company_name != "Data Platform":
+        app_title = f"{app_title} · {company_name}"
+    companion_link = (
+        (t("nav.dictionary", locale=locale),
+         dictionary_handoff_url(is_simulating=user.is_simulating) or get_dd_app_url())
+        if user is not None else None
+    )
     res = render_header(
-        app_title=brand_profile.get("company_name") or t("app.title", locale=locale),
+        app_title=app_title,
         brand_profile=brand_profile,
         nav_tabs=nav_tabs,
+        companion_link=companion_link,
         active_tab=active_tab,
         on_tab_select=_on_tab,
         locale=locale,
@@ -84,13 +94,19 @@ def render_portal_header(
 
 def render_portal_signin(*, locale: str) -> None:
     """Render Entra ID sign-in and gated development mock persona cards."""
-    st.caption(t("auth.eyebrow", locale=locale))
-    st.title(t("auth.headline", locale=locale))
-    st.write(t("auth.subcopy", locale=locale))
+    intro, action = st.columns([6, 4], gap="large")
+    with intro, st.container(key="platform_signin_intro"):
+        st.title(t("auth.headline", locale=locale), anchor=False)
+        st.write(t("auth.subcopy", locale=locale))
+    with action, st.container(key="platform_signin_panel"):
+        _render_portal_auth_controls(locale=locale)
 
+
+def _render_portal_auth_controls(*, locale: str) -> None:
     if get_handoff_secret():
+        st.subheader(t("auth.dev_personas", locale=locale), anchor=False)
         st.html(
-            '<form method="post" action="/api/v1/auth/demo-browser-login">'
+            '<form class="portal-demo-signin" method="post" action="/api/v1/auth/demo-browser-login">'
             f'<input type="hidden" name="open_dictionary" value="{escape(st.query_params.get("open_dictionary", ""))}">'
             f'<input type="hidden" name="table" value="{escape(st.query_params.get("table", "")[:255])}">'
             + " ".join(
@@ -106,21 +122,20 @@ def render_portal_signin(*, locale: str) -> None:
         for p in list_mock_personas():
             personas_payload.append({"id": p.id, "name": f"{p.label} — {p.name}"})
 
-    def _on_entra() -> None:
-        st.info(t("auth.sign_in_entra", locale=locale))
-
     def _on_persona(pid: str) -> None:
         st.session_state["portal_user_persona"] = pid
         st.session_state["portal_simulated_groups"] = None
         st.rerun()
 
     auth_url = "/api/v1/auth/login" if not is_mock_auth_enabled() else None
+    if auth_url:
+        st.subheader(t("auth.sign_in_eyebrow", locale=locale), anchor=False)
     render_signin_view(
         locale=locale,
         auth_url=auth_url,
-        on_entra_signin=_on_entra,
         dev_personas=personas_payload,
         on_persona_signin=_on_persona,
+        show_heading=False,
     )
 
 
@@ -129,10 +144,12 @@ def render_simulator_bar(user: AuthenticatedUser, *, locale: str) -> None:
     if not user.is_admin:
         return
 
-    with st.container(border=True):
+    with st.expander(
+        t("simulator.eyebrow", locale=locale).removeprefix("§ "),
+        expanded=st.session_state.get("portal_simulated_groups") is not None,
+    ):
         cols = st.columns([2, 4, 2])
         with cols[0]:
-            st.caption(t("simulator.eyebrow", locale=locale))
             st.write(t("simulator.prompt", locale=locale))
         all_groups = list_all_known_groups()
         preset_ids: list[str] = ["none", "all_employees", "finance_group", "research_group", "hr_group", "it_group"]
@@ -203,7 +220,7 @@ def render_portal_footer(user: Optional[AuthenticatedUser], *, locale: str) -> N
     """Render standardized bilingual footer with companion Data Dictionary link."""
     if user is not None:
         dept = format_department(user.department, locale=locale)
-        extra = f"{t('app.footer_home', locale=locale, department=dept)} · {t('app.footer_companion', locale=locale)} {get_dd_app_url()}"
+        extra = t("app.footer_home", locale=locale, department=dept)
     else:
         extra = t("app.footer_signin", locale=locale)
     render_footer(locale=locale, extra_text=extra)

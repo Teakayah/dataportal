@@ -1,6 +1,8 @@
 """Data Portal Streamlit entrypoint powered by ``platform_ui`` and ``platform_core``."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 from platform_ui.theme import BrandProfileClient, inject_theme_css
 
@@ -49,6 +51,7 @@ def main() -> None:
     brand_profile = _load_active_brand()
     prefs = get_theme_preferences_for_user(user)
     inject_theme_css(brand_profile, theme_preferences=prefs)
+    st.html(Path(__file__).parent / "src" / "ui" / "editorial.css")
 
     render_portal_header(user, brand_profile)
 

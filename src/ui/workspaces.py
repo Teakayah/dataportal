@@ -30,7 +30,7 @@ def _render_table_detail_panel(user: AuthenticatedUser, table_name: str, *, loca
             is_simulating=user.is_simulating,
         )
     )
-    with st.container(border=True):
+    with st.container(key="portal_table_detail", border=True):
         st.caption(t("dialog.table_eyebrow", locale=locale))
         if not detail:
             st.warning(t("dialog.table_not_accessible", locale=locale))
@@ -40,7 +40,7 @@ def _render_table_detail_panel(user: AuthenticatedUser, table_name: str, *, loca
                 t(
                     "dialog.table_meta",
                     locale=locale,
-                    domain=detail.get("domain") or "—",
+                    domain=format_domain(detail.get("domain") or "—", locale=locale),
                     steward=detail.get("steward_email") or "—",
                     quality=f"{detail.get('dq_score') or '—'} ({detail.get('dq_status') or '—'})",
                 )
@@ -102,8 +102,7 @@ def _render_access_request_form(user: AuthenticatedUser, target: dict[str, str],
 
 def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Dashboards & Workspaces with discoverable toggle and access requests."""
-    st.caption(t("workspaces.eyebrow", locale=locale))
-    st.title(t("workspaces.title", locale=locale))
+    st.title(t("workspaces.title", locale=locale), anchor=False)
 
     if st.session_state.get("portal_status_banner"):
         st.success(st.session_state["portal_status_banner"])
@@ -156,9 +155,10 @@ def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
 
     st.subheader(t("workspaces.workspaces_heading", locale=locale, count=len(workspaces)))
     for ws in workspaces:
-        with st.container(border=True):
+        with st.container(key=f"portal_record_workspace_{ws['workspace_id']}"):
             badge = t("workspaces.granted", locale=locale) if ws["has_access"] else t("workspaces.restricted", locale=locale)
-            st.markdown(f"**{ws['name']}** · `{badge}` · {format_domain(ws['domain'], locale=locale)}")
+            st.caption(f"{format_domain(ws['domain'], locale=locale)} · {badge}")
+            st.subheader(ws["name"], anchor=False)
             st.write(ws["description"])
             st.caption(t("workspaces.owner_dashboards_many", locale=locale, owner=ws["steward_email"], count=ws["dashboard_count"]))
             c1, c2, c3 = st.columns(3)
@@ -193,9 +193,10 @@ def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
 
     st.subheader(t("workspaces.dashboards_heading", locale=locale, count=len(dashboards)))
     for db in dashboards:
-        with st.container(border=True):
+        with st.container(key=f"portal_record_dashboard_{db['dashboard_id']}"):
             badge = t("workspaces.granted", locale=locale) if db["has_access"] else t("workspaces.restricted", locale=locale)
-            st.markdown(f"**{db['name']}** · `{badge}` · {format_domain(db['domain'], locale=locale)}")
+            st.caption(f"{format_domain(db['domain'], locale=locale)} · {badge}")
+            st.subheader(db["name"], anchor=False)
             st.write(db["description"])
             st.caption(
                 t(

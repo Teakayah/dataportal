@@ -40,6 +40,26 @@ def test_signin_view_and_production_mock_gate(client, monkeypatch):
     assert prod_personas == []
 
 
+def test_home_search_and_featured_definition_follow_real_navigation(client):
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+
+    at.text_input[0].set_value("Encumbrances")
+    submit = next(button for button in at.button if (button.key or "").startswith("FormSubmitter:portal_home_search-"))
+    submit.click().run()
+    assert at.session_state["portal_tab"] == "search"
+    assert at.text_input(key="search_query_input").value == "Encumbrances"
+    assert not at.exception
+
+    at.button(key="platform_nav_overview").click().run()
+    table = "research_org.finance.encumbrances"
+    at.button(key=f"ov_linked_db-budget-variance_{table}").click().run()
+    assert at.session_state["portal_selected_table"] == table
+    assert at.session_state["portal_tab"] == "workspaces"
+    assert table in [heading.value for heading in at.subheader]
+    assert not at.exception
+
+
 def test_end_to_end_finance_user_overview_workspaces_search_and_assistant(client):
     """Exercise Sign-in -> Overview -> Workspaces (discoverable + Request Access) -> Search -> Assistant -> Sign out."""
     at = AppTest.from_file(APP_PATH, default_timeout=15)

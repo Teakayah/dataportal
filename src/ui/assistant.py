@@ -15,12 +15,11 @@ _DOMAINS = ("", "Enterprise", "Finance", "Research", "HR", "IT")
 
 def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Guided Helper view."""
-    st.caption(t("assistant.eyebrow", locale=locale))
-    st.title(t("assistant.title", locale=locale))
+    st.title(t("assistant.title", locale=locale), anchor=False)
     st.write(t("assistant.subtitle", locale=locale))
 
     left, right = st.columns([2, 3])
-    with left:
+    with left, st.container(key="portal_assistant_prompt"):
         intent = st.radio(
             t("assistant.step_intent", locale=locale),
             options=list(_INTENTS),
@@ -67,7 +66,7 @@ def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
                     results_count=len(result["dashboards"]) + len(result["tables"]),
                 )
 
-    with right:
+    with right, st.container(key="portal_assistant_results"):
         st.subheader(t("assistant.results_title", locale=locale))
         res = st.session_state.get("portal_assistant_result")
         if not res:
