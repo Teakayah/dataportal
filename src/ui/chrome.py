@@ -1,6 +1,7 @@
 """Shared Streamlit chrome: ``platform_ui`` header/footer/theme, sign-in, and Admin Role Simulator bar."""
 from __future__ import annotations
 
+from html import escape
 from typing import Any, Optional
 
 import streamlit as st

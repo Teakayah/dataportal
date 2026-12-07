@@ -39,6 +39,25 @@ def test_signin_view_and_production_mock_gate(client, monkeypatch):
     assert prod_personas == []
 
 
+def test_joint_demo_signin_renders_browser_login_form(client, monkeypatch, tmp_path):
+    handoff_key = tmp_path / "handoff.key"
+    handoff_key.write_text("x" * 48, encoding="utf-8")
+    monkeypatch.delenv("DD_DEMO_HANDOFF_SECRET", raising=False)
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET_FILE", str(handoff_key))
+    at = AppTest.from_file(APP_PATH, default_timeout=15)
+    at.query_params["open_dictionary"] = "1"
+    at.query_params["table"] = "research_org.finance.revenue&expenses"
+    at.run()
+
+    assert not at.exception
+    html = "\n".join(element.proto.body for element in at.get("html"))
+    assert 'method="post" action="/api/v1/auth/demo-browser-login"' in html
+    assert 'name="persona" value="admin"' in html
+    assert 'name="persona" value="finance"' in html
+    assert 'name="open_dictionary" value="1"' in html
+    assert 'name="table" value="research_org.finance.revenue&amp;expenses"' in html
+
+
 def test_home_search_and_featured_definition_follow_real_navigation(client):
     at = AppTest.from_file(APP_PATH, default_timeout=15).run()
     at.button(key="platform_persona_finance").click().run()
