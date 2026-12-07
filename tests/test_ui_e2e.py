@@ -14,7 +14,6 @@ from src.db import (
     read_table_merged,
 )
 from src.services.admin_audit import list_admin_audit
-from src.services.branding import get_active_brand_profile
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = str(ROOT / "app.py")
@@ -55,8 +54,11 @@ def test_home_search_and_featured_definition_follow_real_navigation(client):
     table = "research_org.finance.encumbrances"
     at.button(key=f"ov_linked_db-budget-variance_{table}").click().run()
     assert at.session_state["portal_selected_table"] == table
-    assert at.session_state["portal_tab"] == "workspaces"
+    assert at.session_state["portal_tab"] == "overview"
     assert table in [heading.value for heading in at.subheader]
+    assert not at.exception
+    at.button(key="ws_close_table_detail").click().run()
+    assert at.session_state["portal_selected_table"] is None
     assert not at.exception
 
 
@@ -96,7 +98,11 @@ def test_end_to_end_finance_user_overview_workspaces_search_and_assistant(client
     just_area = next(ta for ta in at.text_area if ta.key == "portal_access_justification")
     just_area.set_value("Need cross-functional portfolio context for Q4 financial planning.")
     # Form submit button inside portal_access_request_form
-    submit_btn = next(b for b in at.button if "Request" in b.label or "Submit" in b.label)
+    submit_btn = next(
+        b
+        for b in at.button
+        if (b.key or "").startswith("FormSubmitter:portal_access_request_form-") and "Submit" in b.label
+    )
     submit_btn.click().run()
     assert not at.exception
     reqs = list_access_requests(user_oid="mock-oid-finance")
@@ -164,8 +170,8 @@ def test_admin_role_simulator_and_telemetry_suppression(client):
     assert at.session_state["portal_simulated_groups"] is None
 
 
-def test_stewardship_admin_insights_catalog_and_branding_studio(client):
-    """Non-admins see 403 on Admin view; admins manage Insights sync, Catalog/Notices, and Branding."""
+def test_stewardship_admin_insights_and_catalog(client):
+    """Non-admins see 403 on the Admin view and admins can manage Insights and Catalog."""
     # Verify non-admin blocked from Admin route
     at_user = AppTest.from_file(APP_PATH, default_timeout=15)
     at_user.run()
@@ -211,21 +217,197 @@ def test_stewardship_admin_insights_catalog_and_branding_studio(client):
     anns = list_announcements_for_groups(["SELECT_ALL_USERS"])
     assert any(a["title"] == "Q4 Freeze Window" for a in anns)
 
-    # 3. Branding Studio subtab -> preview, publish, restore v1, reset
-    next(b for b in at.button if b.key == "admin_subtab_branding").click().run()
-    assert not at.exception
-    next(ti for ti in at.text_input if ti.key == "brand_company_name").set_value("Northstar Analytics")
-    next(b for b in at.button if b.key == "brand_preview_btn").click().run()
-    assert not at.exception
-    assert at.session_state["portal_brand_preview"]["valid"] is True
+    assert not any(b.key == "admin_subtab_branding" for b in at.button)
 
-    next(b for b in at.button if b.key == "brand_publish_btn").click().run()
-    assert not at.exception
-    published = get_active_brand_profile()
-    assert published["company_name"] == "Northstar Analytics"
-    assert published["version"] >= 2
 
-    next(b for b in at.button if b.key == "brand_restore_1").click().run()
+def test_telemetry_fixes_redirect_and_admin_parity(client, monkeypatch):
+    """Verify pin telemetry fix, search dedupe, tracked /go redirects, catalog CRUD delete, and Portal role gating."""
+    # 1. Pinning on Overview must NOT emit dashboard_open events
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+    pbi_before = [e for e in read_table_merged("portal_events") if e.get("event_type") == "dashboard_open"]
+    feat_pin = next(b for b in at.button if b.key and b.key.startswith("ov_feat_pin_"))
+    feat_pin.click().run()
+    pbi_after = [e for e in read_table_merged("portal_events") if e.get("event_type") == "dashboard_open"]
+    assert len(pbi_after) == len(pbi_before)
+
+    # 2. Search telemetry deduplication across identical reruns
+    at.button(key="platform_nav_search").click().run()
+    at.text_input(key="search_query_input").set_value("grant").run()
+    searches_after_first = [e for e in read_table_merged("portal_events") if e.get("event_type") == "search"]
+    at.button(key="search_scope_pill_all").click().run()
+    searches_after_rerun = [e for e in read_table_merged("portal_events") if e.get("event_type") == "search"]
+    assert len(searches_after_rerun) == len(searches_after_first)
+
+    # 3. In-place Definition dialog from Search keeps user on search tab
+    def_btn = next(b for b in at.button if b.key and b.key.startswith("srch_def_"))
+    def_btn.click().run()
+    assert at.session_state["portal_tab"] == "search"
+    assert at.session_state["portal_selected_table"] is not None
+    at.button(key="ws_close_table_detail").click().run()
+    assert at.session_state["portal_selected_table"] is None
+
+    # 4. Zero-result search offers Guided Helper handoff
+    at.text_input(key="search_query_input").set_value("nonexistent_metric_xyz_999").run()
+    at.button(key="search_empty_assistant").click().run()
+    assert at.session_state["portal_tab"] == "assistant"
+    assert at.session_state["portal_assistant_question"] == "nonexistent_metric_xyz_999"
+
+    # 5. Tracked redirect endpoint GET /api/v1/portal/go logs event + updates recents, never open-redirects
+    headers = {"Authorization": "Bearer mock-finance"}
+    resp = client.get(
+        "/api/v1/portal/go?asset_type=dashboard&asset_id=db-budget-variance",
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith("https://")
+    assert any(
+        e.get("event_type") == "dashboard_open" and e.get("asset_id") == "db-budget-variance"
+        for e in read_table_merged("portal_events")
+    )
+    bad_resp = client.get(
+        "/api/v1/portal/go?asset_type=dashboard&asset_id=does-not-exist",
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert bad_resp.status_code == 404
+
+    # 6. Admin Catalog delete workspace & zero-result prefill to Catalog
+    at_admin = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at_admin.button(key="platform_persona_admin").click().run()
+    at_admin.button(key="platform_nav_admin").click().run()
+    at_admin.button(key="admin_subtab_catalog").click().run()
+    at_admin.text_input(key="adm_ws_name").set_value("Temp Delete Workspace")
+    at_admin.text_input(key="adm_ws_dom").set_value("IT")
+    at_admin.text_input(key="adm_ws_desc").set_value("To be deleted")
+    next(b for b in at_admin.button if "Save workspace" in b.label).click().run()
+    created_ws = next(
+        w for w in list_authorized_workspaces(list_all_known_groups(), include_discoverable=True)
+        if w["name"] == "Temp Delete Workspace"
+    )
+    at_admin.button(key=f"adm_del_ws_{created_ws['workspace_id']}").click().run()
+    assert not any(
+        w["workspace_id"] == created_ws["workspace_id"]
+        for w in list_authorized_workspaces(list_all_known_groups(), include_discoverable=True)
+    )
+
+    # 7. Brand-only administrators do not gain Portal stewardship access.
+    at_brand = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at_brand.session_state["portal_entra_user"] = {
+        "oid": "brand-only-oid",
+        "email": "brand.admin@research-org.ca",
+        "name": "Brand Admin",
+        "department": "Brand & Communications",
+        "groups": ["all_employees"],
+        "roles": ["brand_administrator"],
+    }
+    at_brand.session_state["portal_tab"] = "admin"
+    at_brand.run()
+    assert not at_brand.exception
+    admin_subtab_keys = {b.key for b in at_brand.button if b.key and b.key.startswith("admin_subtab_")}
+    assert not admin_subtab_keys
+    assert at_brand.error
+
+
+def test_live_interaction_widget_sync_and_polish(client):
+    """Click Assistant example chips, Search sample pills, Simulator multi-group pills, and Search gaps prefill."""
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_admin").click().run()
     assert not at.exception
-    next(b for b in at.button if b.key == "brand_reset_btn").click().run()
+
+    # 1. Sample topic chip on Search updates search_query_input without stale state
+    at.button(key="platform_nav_search").click().run()
+    at.button(key="search_sample_encumbrance").click().run()
     assert not at.exception
+    assert at.text_input(key="search_query_input").value == "encumbrance"
+
+    # 2. Second search from Overview updates existing search_query_input
+    at.button(key="platform_nav_overview").click().run()
+    at.text_input[0].set_value("grant")
+    next(b for b in at.button if (b.key or "").startswith("FormSubmitter:portal_home_search-")).click().run()
+    assert not at.exception
+    assert at.session_state["portal_tab"] == "search"
+    assert at.text_input(key="search_query_input").value == "grant"
+
+    # 3. Clicking zero-result gap handoff & Assistant example chips must not crash or keep stale input
+    at.text_input(key="search_query_input").set_value("missing_topic_for_helper").run()
+    at.button(key="search_empty_assistant").click().run()
+    assert not at.exception
+    assert at.text_area(key="assistant_question_input").value == "missing_topic_for_helper"
+
+    at.button(key="assistant_example_1").click().run()
+    assert not at.exception
+    assert "Grant awards" in at.text_area(key="assistant_question_input").value
+    at.button(key="assistant_submit_btn").click().run()
+    assert not at.exception
+    assert at.session_state["portal_assistant_result"] is not None
+
+    # 4. Multi-group Simulator toggle pill persists across reruns (not wiped by selectbox)
+    at.button(key="sim_grp_pill_research_group").click().run()
+    assert not at.exception
+    assert at.session_state["portal_simulated_groups"] == ["research_group"]
+    at.run()
+    assert at.session_state["portal_simulated_groups"] == ["research_group"]
+    at.button(key="portal_sim_reset").click().run()
+    assert at.session_state["portal_simulated_groups"] is None
+
+    # 5. Zero-result gap -> "+ Add catalog entry" prefills adm_db_name even after visiting Catalog once
+    at.button(key="platform_nav_admin").click().run()
+    at.button(key="admin_subtab_catalog").click().run()
+    assert not at.exception
+    at.button(key="admin_subtab_insights").click().run()
+    from src.services.analytics import get_utilization_insights
+    top_gap = get_utilization_insights(days=30)["zero_result_queries"][0]["query"]
+    at.button(key="admin_view_search_gaps").click().run()
+    assert at.session_state["portal_admin_subtab"] == "search_gaps"
+    assert at.selectbox(key="admin_search_gaps_period").value == 30
+    assert top_gap in "\n".join(el.proto.body for el in at.get("html"))
+    at.selectbox(key="admin_search_gaps_period").select(7).run()
+    assert at.selectbox(key="admin_gap_query").value == top_gap
+    at.button(key="adm_gap_add").click().run()
+    assert not at.exception
+    assert at.session_state["portal_admin_subtab"] == "catalog"
+    assert at.text_input(key="adm_db_name").value == top_gap
+
+
+
+def test_theme_persists_across_signin_tabs_and_signout(client):
+    """Selected theme must follow across Sign-In, every Portal tab, Admin, and Sign-Out."""
+    def _assert_theme(app_test: AppTest, mode: str, expected_paper: str) -> None:
+        assert not app_test.exception
+        styles = "\n".join(m.value for m in app_test.markdown)
+        assert f":root, :root[data-theme] {{\n  --paper: {expected_paper};" in styles
+        other = "light" if mode == "dark" else "dark"
+        assert f':root[data-theme="{other}"] {{' not in styles
+        html_dump = "\n".join(str(getattr(h.proto, "body", "")) for h in app_test.get("html"))
+        assert f"platform_theme_mode={mode}" in html_dump
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert not at.exception
+
+    # Choose Dark on Sign-In and sign in -> must stay Dark on Overview
+    at.button(key="platform_theme_dark").click().run()
+    _assert_theme(at, "dark", "#161412")
+
+    at.button(key="platform_persona_admin").click().run()
+    _assert_theme(at, "dark", "#161412")
+
+    # Navigate across every tab and back to Overview -> must remain Dark
+    for nav_key in (
+        "platform_nav_workspaces",
+        "platform_nav_search",
+        "platform_nav_assistant",
+        "platform_nav_admin",
+        "platform_nav_overview",
+    ):
+        at.button(key=nav_key).click().run()
+        _assert_theme(at, "dark", "#161412")
+
+    # Switch to Light on Overview, visit Workspaces, then Sign Out -> must stay Light
+    at.button(key="platform_theme_light").click().run()
+    _assert_theme(at, "light", "#FAF7F0")
+    at.button(key="platform_nav_workspaces").click().run()
+    _assert_theme(at, "light", "#FAF7F0")
+    at.button(key="platform_sign_out").click().run()
+    _assert_theme(at, "light", "#FAF7F0")

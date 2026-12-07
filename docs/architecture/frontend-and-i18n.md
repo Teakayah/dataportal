@@ -10,7 +10,7 @@ Data Portal's user interface is built in pure Python 3.11 using **Streamlit** an
 - **`src/ui/workspaces.py`**: Dashboards & Workspaces catalog with *"Include discoverable workspaces"* toggle, domain filter, Unity Catalog definition viewer, and inline Access Request form.
 - **`src/ui/search.py`**: Unified Search across Power BI workspaces/dashboards and Data Dictionary Unity Catalog tables.
 - **`src/ui/assistant.py`**: Guided Helper (`kpi_dashboard`, `table_definition`, `lineage_trace`, `access_help`).
-- **`src/ui/admin.py`**: Stewardship Admin (Utilization Insights + CSV export + Databricks/Power BI sync, Catalog & Access Requests approval, Branding Studio with logo upload + WCAG 2.1 AA preview + publish/restore/reset).
+- **`src/ui/admin.py`**: Stewardship Admin (Utilization Insights, Search gaps, CSV export, Databricks and Power BI sync, and Catalog & Access Requests). Admin Console hosts the company branding editor and uses the Portal branding API.
 
 ## Internationalization & Theme Persistence
 

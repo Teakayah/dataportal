@@ -1,13 +1,19 @@
-"""Dashboards & Workspaces catalog view with discoverable toggle, table inspection, and Access Request."""
+"""Dashboards & Workspaces catalog view with domain pills, 2-col card grids, and in-place modals."""
 from __future__ import annotations
 
-import logging
+from typing import Any
 
 import streamlit as st
+from platform_ui.components import (
+    render_editorial_card_body,
+    render_editorial_table,
+    render_eyebrow,
+    render_section_header,
+)
+from platform_ui.icons import material_icon
 
 from src.auth import AuthenticatedUser
 from src.db import (
-    create_access_request,
     delete_preference,
     get_user_preferences,
     list_access_requests,
@@ -15,98 +21,218 @@ from src.db import (
     list_authorized_workspaces,
     upsert_preference,
 )
-from src.services.dd_client import get_table_detail
-from src.platform_auth import dictionary_access_token
-from src.ui.i18n import format_domain, t
-from src.ui.state import log_ui_event, run_async
+from src.ui.i18n import (
+    format_domain,
+    format_group_list,
+    format_number_locale,
+    format_report_type,
+    format_table_title,
+    t,
+)
+from src.ui.state import push_toast, tracked_asset_url
 
 
-def _render_table_detail_panel(user: AuthenticatedUser, table_name: str, *, locale: str) -> None:
-    detail = run_async(
-        get_table_detail(
-            table_name,
-            user.effective_groups,
-            bearer_token=run_async(dictionary_access_token(user)),
-            is_simulating=user.is_simulating,
-        )
-    )
-    with st.container(key="portal_table_detail", border=True):
-        st.caption(t("dialog.table_eyebrow", locale=locale))
-        if not detail:
-            st.warning(t("dialog.table_not_accessible", locale=locale))
+def _toggle_pin(
+    user: AuthenticatedUser,
+    asset_type: str,
+    asset_id: str,
+    is_pinned: bool,
+    *,
+    locale: str,
+) -> None:
+    if is_pinned:
+        delete_preference(user.oid, asset_type, asset_id, "pin")
+        push_toast(t("shelf.toast_removed", locale=locale), icon=material_icon("pin"))
+    else:
+        upsert_preference(user.oid, asset_type, asset_id, "pin")
+        push_toast(t("shelf.toast_pinned", locale=locale), icon=material_icon("pin"))
+
+
+def _render_workspace_card(
+    user: AuthenticatedUser,
+    ws: dict[str, Any],
+    *,
+    ws_filter: str | None,
+    locale: str,
+) -> None:
+    ws_id = ws["workspace_id"]
+    is_filtered = ws_filter == ws_id
+    container_key = f"portal_card_feat_ws_{ws_id}" if is_filtered else f"portal_card_ws_{ws_id}"
+    with st.container(key=container_key):
+        db_count = int(ws.get("dashboard_count") or 0)
+        owner_key = "workspaces.owner_dashboards_one" if db_count == 1 else "workspaces.owner_dashboards_many"
+        meta_lines = [
+            t(
+                owner_key,
+                locale=locale,
+                owner=ws["steward_email"],
+                count=format_number_locale(db_count, locale=locale),
+            )
+        ]
+        if ws["has_access"]:
+            granted_groups = format_group_list(ws.get("granted_via") or (), locale=locale)
+            if granted_groups:
+                meta_lines.append(t("workspaces.shared_with", locale=locale, groups=granted_groups))
         else:
-            st.subheader(detail["full_name"])
-            st.caption(
-                t(
-                    "dialog.table_meta",
-                    locale=locale,
-                    domain=format_domain(detail.get("domain") or "—", locale=locale),
-                    steward=detail.get("steward_email") or "—",
-                    quality=f"{detail.get('dq_score') or '—'} ({detail.get('dq_status') or '—'})",
+            req_groups = format_group_list(ws.get("required_groups") or (), locale=locale)
+            if req_groups:
+                meta_lines.append(t("workspaces.steward_review_with_groups", locale=locale, groups=req_groups))
+            else:
+                meta_lines.append(t("workspaces.steward_review_required", locale=locale))
+
+        badge_lbl = t("workspaces.granted" if ws["has_access"] else "workspaces.restricted", locale=locale)
+        render_editorial_card_body(
+            eyebrow=format_domain(ws["domain"], locale=locale),
+            title=ws["name"],
+            description=ws["description"],
+            badge=(
+                badge_lbl,
+                "granted" if ws["has_access"] else "restricted",
+                "check" if ws["has_access"] else "lock",
+            ),
+            meta_lines=meta_lines,
+        )
+
+        with st.container(horizontal=True, gap="small"):
+            tracked_ws = tracked_asset_url(
+                "workspace",
+                ws_id,
+                ws.get("workspace_url"),
+                is_simulating=user.is_simulating,
+            )
+            if ws["has_access"] and tracked_ws:
+                st.link_button(
+                    t("workspaces.open_workspace", locale=locale),
+                    tracked_ws,
+                    type="primary",
+                    icon=material_icon("external"),
                 )
-            )
-            st.write(detail.get("description") or t("dialog.table_no_desc", locale=locale))
-            if detail.get("columns"):
-                st.dataframe(detail["columns"], width="stretch", hide_index=True)
-            st.link_button(t("dialog.open_dictionary", locale=locale), detail["dd_app_link"])
-        if st.button(t("a11y.close_table_preview", locale=locale), key="ws_close_table_detail"):
-            st.session_state["portal_selected_table"] = None
-            st.rerun()
+            else:
+                if st.button(
+                    t("workspaces.request_access", locale=locale),
+                    key=f"ws_req_{ws_id}",
+                    type="primary",
+                    icon=material_icon("lock"),
+                ):
+                    st.session_state["portal_selected_table"] = None
+                    st.session_state["portal_access_target"] = {
+                        "asset_type": "workspace",
+                        "asset_id": ws_id,
+                        "name": ws["name"],
+                    }
+                    st.rerun()
 
-
-def _render_access_request_form(user: AuthenticatedUser, target: dict[str, str], *, locale: str) -> None:
-    with st.container(border=True):
-        st.caption(t("dialog.access_eyebrow", locale=locale))
-        st.subheader(target["name"])
-        with st.form(key="portal_access_request_form"):
-            justification = st.text_area(
-                t("dialog.access_justification_label", locale=locale),
-                placeholder=t("dialog.access_placeholder", locale=locale),
-                key="portal_access_justification",
-            )
-            c1, c2 = st.columns(2)
-            submitted = c1.form_submit_button(t("dialog.submit_access", locale=locale), type="primary")
-            cancelled = c2.form_submit_button(t("dialog.cancel", locale=locale))
-            if cancelled:
-                st.session_state["portal_access_target"] = None
+            if st.button(
+                t("workspaces.show_all" if is_filtered else "workspaces.filter_reports", locale=locale),
+                key=f"ws_filt_{ws_id}",
+                type="primary" if is_filtered else "secondary",
+                icon=material_icon("filter"),
+            ):
+                st.session_state["portal_workspace_filter"] = None if is_filtered else ws_id
                 st.rerun()
-            if submitted:
-                if len(justification.strip()) < 4:
-                    st.error(t("dialog.access_failed", locale=locale))
-                else:
-                    try:
-                        create_access_request(
-                            user_oid=user.oid,
-                            user_email=user.email,
-                            user_name=user.name,
-                            asset_type=target["asset_type"],
-                            asset_id=target["asset_id"],
-                            justification=justification.strip(),
-                            effective_groups=user.effective_groups,
-                        )
-                        log_ui_event(
-                            user,
-                            "access_request",
-                            asset_type=target["asset_type"],
-                            asset_id=target["asset_id"],
-                        )
-                        st.session_state["portal_status_banner"] = t(
-                            "dialog.access_submitted", locale=locale, name=target["name"]
-                        )
+
+            is_pinned = bool(ws["is_pinned"])
+            if st.button(
+                t("workspaces.pinned" if is_pinned else "workspaces.pin", locale=locale),
+                key=f"ws_pin_{ws_id}",
+                icon=material_icon("pin"),
+            ):
+                _toggle_pin(user, "workspace", ws_id, is_pinned, locale=locale)
+                st.rerun()
+
+
+def _render_dashboard_card(
+    user: AuthenticatedUser,
+    db: dict[str, Any],
+    *,
+    locale: str,
+) -> None:
+    db_id = db["dashboard_id"]
+    container_key = f"portal_card_feat_db_{db_id}" if db.get("is_featured") else f"portal_card_db_{db_id}"
+    with st.container(key=container_key):
+        rtype = format_report_type(db.get("report_type") or "Report", locale=locale)
+        badge_lbl = t("workspaces.granted" if db["has_access"] else "workspaces.restricted", locale=locale)
+        refresh_meta = t(
+            "workspaces.refreshes",
+            locale=locale,
+            workspace=db.get("workspace_name") or db["workspace_id"],
+            cadence=db["refresh_cadence"],
+        )
+        render_editorial_card_body(
+            eyebrow=f"{format_domain(db['domain'], locale=locale)} · {rtype}",
+            title=db["name"],
+            description=db["description"],
+            badge=(
+                badge_lbl,
+                "granted" if db["has_access"] else "restricted",
+                "check" if db["has_access"] else "lock",
+            ),
+            meta_lines=[refresh_meta],
+        )
+
+        linked_tables = list(db.get("linked_tables") or ())
+        if linked_tables:
+            st.caption(t("workspaces.underlying_definitions", locale=locale))
+            with st.container(horizontal=True, gap="small"):
+                for idx, tbl in enumerate(linked_tables):
+                    btn_key = f"db_tbl_{db_id}" if idx == 0 else f"db_tbl_{db_id}_{idx}"
+                    if st.button(
+                        format_table_title(tbl),
+                        key=btn_key,
+                        help=tbl,
+                        icon=material_icon("book"),
+                    ):
                         st.session_state["portal_access_target"] = None
+                        st.session_state["portal_selected_table"] = tbl
+                        st.session_state["portal_last_logged_table"] = None
                         st.rerun()
-                    except ValueError as exc:
-                        logging.getLogger(__name__).warning("Access request failed: %s", type(exc).__name__)
-                        st.error(t("dialog.access_failed", locale=locale))
+
+        with st.container(horizontal=True, gap="small"):
+            tracked_db = tracked_asset_url(
+                "dashboard",
+                db_id,
+                db.get("embed_or_deep_url"),
+                is_simulating=user.is_simulating,
+            )
+            if db["has_access"] and tracked_db:
+                st.link_button(
+                    t("workspaces.open_pbi", locale=locale),
+                    tracked_db,
+                    type="primary",
+                    icon=material_icon("external"),
+                )
+            else:
+                if st.button(
+                    t("workspaces.request_access", locale=locale),
+                    key=f"db_req_{db_id}",
+                    type="primary",
+                    icon=material_icon("lock"),
+                ):
+                    st.session_state["portal_selected_table"] = None
+                    st.session_state["portal_access_target"] = {
+                        "asset_type": "dashboard",
+                        "asset_id": db_id,
+                        "name": db["name"],
+                    }
+                    st.rerun()
+
+            is_pinned = bool(db["is_pinned"])
+            if st.button(
+                t("workspaces.pinned" if is_pinned else "workspaces.pin", locale=locale),
+                key=f"db_pin_{db_id}",
+                icon=material_icon("pin"),
+            ):
+                _toggle_pin(user, "dashboard", db_id, is_pinned, locale=locale)
+                st.rerun()
 
 
 def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
-    """Render Dashboards & Workspaces with discoverable toggle and access requests."""
-    st.title(t("workspaces.title", locale=locale), anchor=False)
-
-    if st.session_state.get("portal_status_banner"):
-        st.success(st.session_state["portal_status_banner"])
-        st.session_state["portal_status_banner"] = None
+    """Render Dashboards & Workspaces with domain pills, responsive 2-col cards, and modal dialogs."""
+    render_section_header(
+        t("workspaces.title", locale=locale),
+        eyebrow=t("workspaces.eyebrow", locale=locale),
+        level=1,
+    )
 
     include_disc = st.toggle(
         t("workspaces.show_discoverable", locale=locale),
@@ -120,121 +246,96 @@ def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     pinned_ws = {p["asset_id"] for p in pins if p["asset_type"] == "workspace"}
     pinned_db = {p["asset_id"] for p in pins if p["asset_type"] == "dashboard"}
 
-    workspaces = list_authorized_workspaces(groups, include_discoverable=include_disc, pinned_ids=pinned_ws)
-    ws_filter = st.session_state.get("portal_workspace_filter")
-    dashboards = list_authorized_dashboards(
+    all_workspaces = list_authorized_workspaces(groups, include_discoverable=include_disc, pinned_ids=pinned_ws)
+    all_dashboards = list_authorized_dashboards(
         groups,
         include_discoverable=include_disc,
-        workspace_id=ws_filter,
         pinned_ids=pinned_db,
     )
 
-    domains = sorted({w["domain"] for w in workspaces} | {d["domain"] for d in dashboards})
+    domains = sorted({w["domain"] for w in all_workspaces} | {d["domain"] for d in all_dashboards})
     domain_options = ["all"] + domains
     cur_dom = st.session_state.get("portal_domain_filter", "all")
     if cur_dom not in domain_options:
         cur_dom = "all"
-    selected_dom = st.selectbox(
-        t("a11y.filter_by_domain", locale=locale),
-        options=domain_options,
-        index=domain_options.index(cur_dom),
-        format_func=lambda d: t("workspaces.all_domains", locale=locale) if d == "all" else format_domain(d, locale=locale),
-        key="ws_domain_select",
-    )
-    st.session_state["portal_domain_filter"] = selected_dom
+        st.session_state["portal_domain_filter"] = "all"
 
-    if selected_dom != "all":
-        workspaces = [w for w in workspaces if w["domain"] == selected_dom]
-        dashboards = [d for d in dashboards if d["domain"] == selected_dom]
+    with st.container(key="portal_domain_pills", horizontal=True, gap="small"):
+        for dom in domain_options:
+            lbl = t("workspaces.all_domains", locale=locale) if dom == "all" else format_domain(dom, locale=locale)
+            if st.button(
+                lbl,
+                key=f"ws_dom_pill_{dom}",
+                type="primary" if cur_dom == dom else "secondary",
+            ):
+                st.session_state["portal_domain_filter"] = dom
+                st.session_state["portal_workspace_filter"] = None
+                st.rerun()
 
-    if st.session_state.get("portal_selected_table"):
-        _render_table_detail_panel(user, st.session_state["portal_selected_table"], locale=locale)
+    ws_filter = st.session_state.get("portal_workspace_filter")
+    workspaces = [w for w in all_workspaces if cur_dom == "all" or w["domain"] == cur_dom]
+    dashboards = [
+        d
+        for d in all_dashboards
+        if (cur_dom == "all" or d["domain"] == cur_dom)
+        and (not ws_filter or d["workspace_id"] == ws_filter)
+    ]
 
-    if st.session_state.get("portal_access_target"):
-        _render_access_request_form(user, st.session_state["portal_access_target"], locale=locale)
+    render_eyebrow(t("workspaces.workspaces_heading", locale=locale, count=format_number_locale(len(workspaces), locale=locale)))
+    if not workspaces:
+        st.caption(t("search.empty_title", locale=locale))
+    for i in range(0, len(workspaces), 2):
+        cols = st.columns(2, gap="medium")
+        for col, ws in zip(cols, workspaces[i : i + 2]):
+            with col:
+                _render_workspace_card(user, ws, ws_filter=ws_filter, locale=locale)
 
-    st.subheader(t("workspaces.workspaces_heading", locale=locale, count=len(workspaces)))
-    for ws in workspaces:
-        with st.container(key=f"portal_record_workspace_{ws['workspace_id']}"):
-            badge = t("workspaces.granted", locale=locale) if ws["has_access"] else t("workspaces.restricted", locale=locale)
-            st.caption(f"{format_domain(ws['domain'], locale=locale)} · {badge}")
-            st.subheader(ws["name"], anchor=False)
-            st.write(ws["description"])
-            st.caption(t("workspaces.owner_dashboards_many", locale=locale, owner=ws["steward_email"], count=ws["dashboard_count"]))
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                if ws["has_access"] and ws.get("workspace_url"):
-                    st.link_button(t("workspaces.open_workspace", locale=locale), ws["workspace_url"])
-                else:
-                    if st.button(t("workspaces.request_access", locale=locale), key=f"ws_req_{ws['workspace_id']}"):
-                        st.session_state["portal_access_target"] = {
-                            "asset_type": "workspace",
-                            "asset_id": ws["workspace_id"],
-                            "name": ws["name"],
-                        }
-                        st.rerun()
-            with c2:
-                if st.button(t("workspaces.filter_reports", locale=locale), key=f"ws_filt_{ws['workspace_id']}"):
-                    st.session_state["portal_workspace_filter"] = ws["workspace_id"]
-                    st.rerun()
-            with c3:
-                lbl = t("workspaces.pinned", locale=locale) if ws["is_pinned"] else t("workspaces.pin", locale=locale)
-                if st.button(lbl, key=f"ws_pin_{ws['workspace_id']}"):
-                    if ws["is_pinned"]:
-                        delete_preference(user.oid, "workspace", ws["workspace_id"], "pin")
-                    else:
-                        upsert_preference(user.oid, "workspace", ws["workspace_id"], "pin")
-                    st.rerun()
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        render_eyebrow(t("workspaces.dashboards_heading", locale=locale, count=format_number_locale(len(dashboards), locale=locale)))
+        if ws_filter:
+            if st.button(
+                t("workspaces.clear_workspace_filter", locale=locale),
+                key="ws_clear_filter",
+                icon=material_icon("x"),
+            ):
+                st.session_state["portal_workspace_filter"] = None
+                st.rerun()
 
-    if ws_filter:
-        if st.button(t("workspaces.clear_workspace_filter", locale=locale), key="ws_clear_filter"):
-            st.session_state["portal_workspace_filter"] = None
-            st.rerun()
-
-    st.subheader(t("workspaces.dashboards_heading", locale=locale, count=len(dashboards)))
-    for db in dashboards:
-        with st.container(key=f"portal_record_dashboard_{db['dashboard_id']}"):
-            badge = t("workspaces.granted", locale=locale) if db["has_access"] else t("workspaces.restricted", locale=locale)
-            st.caption(f"{format_domain(db['domain'], locale=locale)} · {badge}")
-            st.subheader(db["name"], anchor=False)
-            st.write(db["description"])
-            st.caption(
-                t(
-                    "workspaces.refreshes",
-                    locale=locale,
-                    workspace=db.get("workspace_name") or db["workspace_id"],
-                    cadence=db["refresh_cadence"],
-                )
-            )
-            b1, b2, b3 = st.columns(3)
-            with b1:
-                if db["has_access"] and db.get("embed_or_deep_url"):
-                    st.link_button(t("workspaces.open_pbi", locale=locale), db["embed_or_deep_url"])
-                else:
-                    if st.button(t("workspaces.request_access", locale=locale), key=f"db_req_{db['dashboard_id']}"):
-                        st.session_state["portal_access_target"] = {
-                            "asset_type": "dashboard",
-                            "asset_id": db["dashboard_id"],
-                            "name": db["name"],
-                        }
-                        st.rerun()
-            with b2:
-                if db.get("linked_tables"):
-                    first_tbl = db["linked_tables"][0]
-                    if st.button(t("workspaces.inspect_lineage", locale=locale), key=f"db_tbl_{db['dashboard_id']}"):
-                        st.session_state["portal_selected_table"] = first_tbl
-                        log_ui_event(user, "dictionary_handoff", asset_type="table", asset_id=first_tbl)
-                        st.rerun()
-            with b3:
-                lbl = t("workspaces.pinned", locale=locale) if db["is_pinned"] else t("workspaces.pin", locale=locale)
-                if st.button(lbl, key=f"db_pin_{db['dashboard_id']}"):
-                    if db["is_pinned"]:
-                        delete_preference(user.oid, "dashboard", db["dashboard_id"], "pin")
-                    else:
-                        upsert_preference(user.oid, "dashboard", db["dashboard_id"], "pin")
-                    st.rerun()
+    if not dashboards:
+        st.caption(t("overview.no_featured", locale=locale))
+    for i in range(0, len(dashboards), 2):
+        cols = st.columns(2, gap="medium")
+        for col, db in zip(cols, dashboards[i : i + 2]):
+            with col:
+                _render_dashboard_card(user, db, locale=locale)
 
     my_reqs = list_access_requests(user_oid=user.oid)
     if my_reqs:
         with st.expander(t("admin.requests_tab", locale=locale), expanded=False):
-            st.dataframe(my_reqs, width="stretch", hide_index=True)
+            headers = [
+                t("admin.col_asset", locale=locale),
+                t("admin.col_justification", locale=locale),
+                t("admin.col_status", locale=locale),
+            ]
+            rows = []
+            for req in my_reqs:
+                atype = str(req.get("asset_type") or "workspace")
+                aid = str(req.get("asset_id") or "")
+                rstatus = str(req.get("status") or "pending")
+                rows.append(
+                    [
+                        {
+                            "text": str(req.get("asset_name") or aid),
+                            "subtext": f"{t(f'shelf.asset.{atype}', locale=locale)} · {aid}",
+                        },
+                        str(req.get("justification") or "—"),
+                        {
+                            "badge": (
+                                t(f"admin.status_{rstatus}", locale=locale),
+                                "granted" if rstatus == "approved" else ("restricted" if rstatus == "pending" else "accent"),
+                                None,
+                            )
+                        },
+                    ]
+                )
+            render_editorial_table(headers, rows)

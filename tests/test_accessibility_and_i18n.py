@@ -6,8 +6,18 @@ from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
-from platform_ui.theme import DEFAULT_BRAND_PROFILE, build_theme_css
-from platform_ui.tokens import DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, validate_palette_contrast
+from platform_ui.theme import (
+    DEFAULT_BRAND_PROFILE,
+    audit_theme_css_wcag,
+    build_theme_css,
+    discover_streamlit_widgets,
+)
+from platform_ui.tokens import (
+    DEFAULT_DARK_TOKENS,
+    DEFAULT_LIGHT_TOKENS,
+    validate_extended_contrast,
+    validate_palette_contrast,
+)
 from src.services.branding import get_active_brand_profile
 from src.ui.i18n import (
     PORTAL_LOCALE_DIR,
@@ -81,6 +91,19 @@ def test_wcag_aa_contrast_and_airgapped_theme_css(monkeypatch):
     default_passed, _ = validate_palette_contrast(DEFAULT_LIGHT_TOKENS, DEFAULT_DARK_TOKENS)
     assert default_passed is True
 
+    ext_passed, ext_checks = validate_extended_contrast(DEFAULT_LIGHT_TOKENS, DEFAULT_DARK_TOKENS)
+    assert ext_passed is True, [c for c in ext_checks if not c["passed"]]
+
+    discovered = discover_streamlit_widgets([ROOT / "app.py", ROOT / "src" / "ui"])
+    assert {"download_button", "dialog", "toggle", "checkbox", "tabs"} <= discovered
+
+    for mode in ("light", "dark", "system"):
+        violations = audit_theme_css_wcag(
+            build_theme_css(DEFAULT_BRAND_PROFILE, theme_mode=mode, airgapped=True),
+            required_widgets=discovered,
+        )
+        assert violations == [], f"WCAG portal CSS audit failed for {mode}: {violations}"
+
     bad_passed, bad_issues = validate_palette_contrast(
         {**DEFAULT_LIGHT_TOKENS, "paper": "#FFFFFF", "ink": "#EEEEEE"},
         DEFAULT_DARK_TOKENS,
@@ -149,3 +172,25 @@ def test_streamlit_locale_and_theme_toggle_preserves_state(client):
     assert at.session_state["portal_locale"] == "en"
     assert at.session_state["portal_tab"] == "search"
     assert PortalThemePreferences("default:mock-oid-admin").load() == "light"
+
+
+def test_business_definition_dialog_wcag_portal_styling(client):
+    """Opening Business data definition in Light mode mounts portal dialog CSS without black-on-black trap."""
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert not at.exception
+    at.button(key="platform_persona_it").click().run()
+    at.button(key="platform_theme_light").click().run()
+
+    def_btn = next(
+        b for b in at.button
+        if b.key and b.key == "ov_definition_research_org.it.cloud_resources"
+    )
+    def_btn.click().run()
+    assert not at.exception
+
+    assert any(h.value == "research_org.it.cloud_resources" for h in at.subheader)
+    html_dump = "\n".join(str(getattr(h.proto, "body", "")) for h in at.get("html"))
+    assert 'class="platform-editorial-table"' in html_dump
+
+    styles = "\n".join(m.value for m in at.markdown if "platform-ui-theme" in m.value)
+    assert audit_theme_css_wcag(styles) == []

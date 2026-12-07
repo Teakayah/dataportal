@@ -1,9 +1,11 @@
 """User-facing portal endpoints (bootstrap, workspaces, dashboards, unified search, assistant, shelf, access requests)."""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import RedirectResponse
+from platform_core.auth import safe_external_href
 
 from src.auth import AuthenticatedUser, get_current_user
 from src.config import get_dd_app_url
@@ -37,7 +39,7 @@ from src.models import (
 )
 from src.platform_auth import dictionary_access_token
 from src.services.analytics import record_event
-from src.services.demo_handoff import dictionary_handoff_url
+from src.services.demo_handoff import dictionary_handoff_url, dictionary_table_link
 from src.services.assistant import answer_where_to_find
 from src.services.dd_client import (
     get_table_detail,
@@ -236,11 +238,12 @@ async def unified_search(
         bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
         pinned_ids=pinned_tbl,
+        report_unavailable=True,
     )
 
-    total = len(matched_ws) + len(matched_db) + len(matched_tables)
+    total = len(matched_ws) + len(matched_db) + len(matched_tables or [])
     # Suppress telemetry during admin simulation so synthetic previews do not skew analytics.
-    if not user.is_simulating:
+    if not user.is_simulating and matched_tables is not None:
         record_event(
             user_oid=user.oid,
             user_email=user.email,
@@ -255,7 +258,7 @@ async def unified_search(
         query=q.strip(),
         workspaces=matched_ws,
         dashboards=matched_db,
-        tables=matched_tables,
+        tables=matched_tables or [],
         total_count=total,
     )
 
@@ -429,3 +432,75 @@ async def submit_access_request(
 async def my_access_requests(user: AuthenticatedUser = Depends(get_current_user)):
     """Return all access requests submitted by the authenticated user."""
     return list_access_requests(user_oid=user.oid)
+
+
+@router.get("/go", include_in_schema=False)
+async def redirect_tracked_asset(
+    asset_type: Literal["workspace", "dashboard", "table", "app"] = Query(...),
+    asset_id: str = Query(..., min_length=1, max_length=256),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Server-side verified redirect endpoint that logs opens/handoffs & recent items without open-redirect risk."""
+    clean_id = asset_id.strip()
+    target_url: str | None = None
+    event_type: str | None = None
+
+    if asset_type == "dashboard":
+        dash = next(
+            (
+                d
+                for d in list_authorized_dashboards(user.effective_groups, include_discoverable=False)
+                if d["dashboard_id"] == clean_id and d.get("has_access")
+            ),
+            None,
+        )
+        if dash:
+            target_url = dash.get("embed_or_deep_url")
+            event_type = "dashboard_open"
+    elif asset_type == "workspace":
+        ws = next(
+            (
+                w
+                for w in list_authorized_workspaces(user.effective_groups, include_discoverable=False)
+                if w["workspace_id"] == clean_id and w.get("has_access")
+            ),
+            None,
+        )
+        if ws:
+            target_url = ws.get("workspace_url")
+            event_type = "workspace_open"
+    elif asset_type == "table":
+        detail = await get_table_detail(
+            clean_id,
+            user.effective_groups,
+            bearer_token=await dictionary_access_token(user),
+            is_simulating=user.is_simulating,
+        )
+        if detail:
+            target_url = dictionary_table_link(clean_id, is_simulating=user.is_simulating)
+            event_type = "dictionary_handoff"
+    elif asset_type == "app" and clean_id == "datadictionary":
+        target_url = dictionary_handoff_url(is_simulating=user.is_simulating) or get_dd_app_url()
+        event_type = "dictionary_handoff"
+
+    safe_target = safe_external_href(target_url)
+    if not safe_target or not event_type:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Requested external target is unavailable or unauthorized.",
+        )
+
+    if not user.is_simulating:
+        record_event(
+            user_oid=user.oid,
+            user_email=user.email,
+            department=user.department,
+            user_groups=user.effective_groups,
+            event_type=event_type,
+            asset_type=asset_type,
+            asset_id=clean_id,
+        )
+        if asset_type in ("workspace", "dashboard", "table"):
+            upsert_preference(user.oid, asset_type, clean_id, "recent")
+
+    return RedirectResponse(url=safe_target, status_code=status.HTTP_302_FOUND)

@@ -171,8 +171,10 @@ async def search_tables(
     bearer_token: Optional[str] = None,
     is_simulating: bool = False,
     pinned_ids: Optional[set[str]] = None,
-) -> list[dict[str, Any]]:
-    """Search authorized Unity Catalog tables via ``dd-api`` or local RO DuckDB fallback."""
+    *,
+    report_unavailable: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Search authorized tables and optionally distinguish an unavailable index from a miss."""
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
@@ -208,7 +210,7 @@ async def search_tables(
             logger.debug("dd-api search unreachable (%s), using local Unity Catalog cache.", exc)
 
     if dictionary_api_required():
-        return []
+        return None if report_unavailable else []
     return _query_local_uc_tables(effective_groups, pinned_ids=pinned, search_query=query)
 
 

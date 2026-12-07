@@ -1,60 +1,36 @@
 """Streamlit session state, async bridge, auth user resolution, and theme preferences."""
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
-from typing import Any, Coroutine, Optional, TypeVar
+from typing import Any, Optional
+from urllib.parse import urlencode
 
 import streamlit as st
-from platform_core.outbox import SnapshotOutOfDate
-from platform_core.preferences import ThemePreferenceStore
+from platform_core.auth import safe_external_href
+from platform_ui.state import (
+    ResilientThemePreferences,
+    flush_toast as _platform_flush_toast,
+    push_toast as _platform_push_toast,
+    run_async,
+    sync_query_param,
+)
 
 from src.auth import AuthenticatedUser, _infer_department, get_mock_personas
-from src.config import get_admin_groups, get_tenant_id
-from src.db import get_runtime
+from src.config import get_admin_groups, get_tenant_id, platform_auth_enabled
+from src.db import get_runtime, upsert_preference
 from src.platform_auth import browser_auth
 from src.services.analytics import record_event
 from src.services import demo_handoff
 from src.ui.i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES
 
-_T = TypeVar("_T")
-
 DEFAULT_TAB = "overview"
 VALID_TABS = ("overview", "workspaces", "search", "assistant", "admin")
 
 
-class PortalThemePreferences:
+class PortalThemePreferences(ResilientThemePreferences):
     """Resilient wrapper around ``platform_core.preferences.ThemePreferenceStore``."""
 
     def __init__(self, principal_id: str) -> None:
-        self.principal_id = principal_id
-
-    def _store(self) -> ThemePreferenceStore:
-        rt = get_runtime()
-        return ThemePreferenceStore(rt.outbox, rt.ro_db, principal_id=self.principal_id)
-
-    def load(self) -> str | None:
-        rt = get_runtime()
-        for _ in range(2):
-            try:
-                return self._store().load()
-            except SnapshotOutOfDate:
-                if rt.snapshot_path.exists():
-                    rt.ro_db.swap_snapshot(rt.snapshot_path)
-        return None
-
-    def save(self, mode: str) -> None:
-        self._store().save(mode)
-
-
-def run_async(coro: Coroutine[Any, Any, _T]) -> _T:
-    """Execute an async service coroutine cleanly inside Streamlit's synchronous script runner."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        super().__init__(get_runtime, principal_id=principal_id)
 
 
 def init_portal_state() -> None:
@@ -66,19 +42,23 @@ def init_portal_state() -> None:
         "portal_user_persona": None,
         "portal_entra_user": None,
         "portal_simulated_groups": None,
+        "portal_simulator_open": False,
         "portal_include_discoverable": False,
         "portal_workspace_filter": None,
         "portal_domain_filter": "all",
         "portal_search_query": "",
         "portal_search_scope": "all",
+        "portal_last_logged_search": None,
+        "portal_last_logged_table": None,
         "portal_assistant_intent": "kpi_dashboard",
         "portal_assistant_domain": "",
         "portal_assistant_question": "",
         "portal_assistant_result": None,
         "portal_selected_table": None,
         "portal_access_target": None,
-        "portal_brand_preview": None,
         "portal_status_banner": None,
+        "portal_catalog_prefill_title": "",
+        "portal_toast": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -194,8 +174,67 @@ def sign_out_current_user() -> None:
     st.session_state["portal_user_persona"] = None
     st.session_state["portal_entra_user"] = None
     st.session_state["portal_simulated_groups"] = None
+    st.session_state["portal_simulator_open"] = False
     st.session_state["portal_sim_select"] = "none"
+    st.session_state["portal_selected_table"] = None
+    st.session_state["portal_access_target"] = None
     st.session_state["portal_tab"] = DEFAULT_TAB
+
+
+def sync_tab_to_query_params(tab: str) -> None:
+    """Update ``st.query_params['tab']`` cleanly on explicit user navigation."""
+    sync_query_param("tab", tab, allowed=VALID_TABS)
+
+
+def push_toast(message: str, *, icon: str | None = None) -> None:
+    """Queue a transient toast notification for display at the end of the render cycle."""
+    _platform_push_toast(message, icon=icon, key="portal_toast")
+
+
+def flush_toast() -> None:
+    """Display and clear any pending toast notification cleanly."""
+    _platform_flush_toast(key="portal_toast")
+
+
+def tracked_asset_url(
+    asset_type: str,
+    asset_id: str,
+    fallback_url: str | None,
+    *,
+    is_simulating: bool = False,
+) -> str | None:
+    """Return a verified external URL, routing through ``/api/v1/portal/go`` when FastAPI session cookies are active."""
+    safe_fallback = safe_external_href(fallback_url)
+    if not safe_fallback:
+        return None
+    if not is_simulating and (demo_handoff.get_handoff_secret() or platform_auth_enabled()):
+        qs = urlencode({"asset_type": asset_type, "asset_id": asset_id})
+        return f"/api/v1/portal/go?{qs}"
+    return safe_fallback
+
+
+def record_recent_and_event(
+    user: AuthenticatedUser,
+    event_type: str,
+    *,
+    asset_type: Optional[str] = None,
+    asset_id: Optional[str] = None,
+) -> Optional[str]:
+    """Record a telemetry event and update personal recents unless admin simulation is active."""
+    event_id = log_ui_event(
+        user,
+        event_type,
+        asset_type=asset_type,
+        asset_id=asset_id,
+    )
+    if (
+        not user.is_simulating
+        and event_type in ("dashboard_open", "workspace_open", "dictionary_handoff")
+        and asset_type in ("workspace", "dashboard", "table")
+        and asset_id
+    ):
+        upsert_preference(user.oid, asset_type, asset_id, "recent")
+    return event_id
 
 
 def get_theme_preferences_for_user(user: Optional[AuthenticatedUser]) -> Optional[PortalThemePreferences]:

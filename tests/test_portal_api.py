@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from src.db import read_table_merged
+from src.services.analytics import get_utilization_insights, record_event
 
 
 def test_unified_search_and_zero_result_tracking(client):
@@ -27,6 +30,44 @@ def test_unified_search_and_zero_result_tracking(client):
     ).json()
     zero_queries = {z["query"] for z in analytics["zero_result_queries"]}
     assert "compensation_bands" in zero_queries
+
+
+def test_search_gaps_group_queries_and_count_successes_in_the_selected_window(client, monkeypatch):
+    now = datetime.now(timezone.utc)
+    baseline = get_utilization_insights(days=7)["summary"]
+    samples = [
+        ("Unmapped   Spend", 0, now - timedelta(days=1)),
+        ("unmapped spend", 0, now - timedelta(days=3)),
+        ("UNMAPPED SPEND", 4, now - timedelta(days=2)),
+        ("unmapped spend", 0, now - timedelta(days=10)),
+        ("unmapped spend", None, now - timedelta(days=1)),
+    ]
+    for query, count, timestamp in samples:
+        monkeypatch.setattr("src.services.analytics._utc_iso", lambda: timestamp.isoformat())
+        record_event("oid", "internal@example.test", "Finance", [], "search", query_text=query, results_count=count)
+
+    recent = get_utilization_insights(days=7)
+    gap = next(row for row in recent["zero_result_queries"] if row["query"] == "Unmapped Spend")
+    assert (gap["search_count"], gap["total_searches"]) == (2, 3)
+    assert gap["last_seen"] == (now - timedelta(days=1)).isoformat()
+    assert recent["summary"]["total_searches"] == baseline["total_searches"] + 3
+    assert recent["summary"]["zero_result_searches"] == baseline["zero_result_searches"] + 2
+    old = next(row for row in get_utilization_insights(days=30)["zero_result_queries"] if row["query"] == "Unmapped Spend")
+    assert (old["search_count"], old["total_searches"]) == (3, 4)
+    assert "internal@example.test" not in str(old)
+
+
+def test_unavailable_dictionary_is_not_counted_as_a_failed_search(client, monkeypatch):
+    async def unavailable(*_args, **kwargs):
+        assert kwargs["report_unavailable"]
+        return None
+
+    monkeypatch.setattr("src.routers.portal.search_tables", unavailable)
+    before = get_utilization_insights()["summary"]["total_searches"]
+    response = client.get("/api/v1/portal/search?q=missing", headers={"Authorization": "Bearer mock-finance"})
+    assert response.status_code == 200
+    assert response.json()["total_count"] == 0
+    assert get_utilization_insights()["summary"]["total_searches"] == before
 
 
 def test_guided_assistant_recommendations(client):

@@ -16,7 +16,8 @@ Built with **Python 3.11**, **Streamlit** (`platform-ui`), **FastAPI** (`platfor
 - **Stewardship Admin**:
   - **Utilization Insights**: DAU/WAU/MAU KPIs, department breakdown, top assets, zero-result search gaps, RFC 4180 CSV export (formula-injection protected), Databricks sync outbox trigger, and Power BI catalog sync.
   - **Catalog & Access Requests**: Approve/reject access requests (with optional security group grant), register/update workspaces & dashboards, and publish targeted announcements.
-  - **Company Branding Studio**: Upload PNG/JPEG/WEBP logos (<= 256 KB, magic-byte checked, bilingual alt text), preview Light/Dark palettes against WCAG 2.1 AA contrast (`platform_ui.tokens`), publish, restore versions, or reset to editorial defaults.
+  - **Search gaps**: Open the drill-down below the zero-result rate to see the most frequent misses, total searches for each phrase, and the date of the last miss. Choose a 7- or 30-day window.
+- **Company branding**: Edit the shared brand in **Admin Console → Branding Studio**. Data Portal displays the published profile and serves its versioned brand API and validated logo assets.
 - **Full EN / FR Bilingual Coverage & Theme Toggle**: `locale/{en,fr}.json` parity (`platform_ui.i18n`, `fr-CA` formatting) and `System` / `Light` / `Dark` theme persistence (`platform_core.preferences.ThemePreferenceStore`) with in-place session state preservation.
 
 ---

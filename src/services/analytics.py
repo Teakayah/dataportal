@@ -94,7 +94,7 @@ def get_utilization_insights(days: int = 30) -> dict[str, Any]:
     zero_searches = 0
     by_dept: dict[str, dict[str, Any]] = {}
     asset_stats: dict[str, dict[str, Any]] = {}
-    zero_queries: dict[str, dict[str, Any]] = {}
+    query_stats: dict[str, dict[str, Any]] = {}
 
     dashboards_by_id = {str(d["dashboard_id"]): d for d in read_table_merged("portal_dashboards")}
     workspaces_by_id = {str(w["workspace_id"]): w for w in read_table_merged("portal_workspaces")}
@@ -117,19 +117,22 @@ def get_utilization_insights(days: int = 30) -> dict[str, Any]:
             dd_handoffs += 1
             dept_bucket["dd_handoffs"] += 1
         elif et == "search":
-            total_searches += 1
-            rc = int(ev.get("results_count") or 0)
-            if rc == 0:
-                zero_searches += 1
-                qt = ev.get("query_text")
-                if qt:
-                    qb = zero_queries.setdefault(
-                        str(qt),
-                        {"query": str(qt), "search_count": 0, "last_seen": ts, "department": dept},
+            count = ev.get("results_count")
+            if count is not None:
+                total_searches += 1
+                failed = int(count) == 0
+                zero_searches += failed
+                phrase = " ".join(str(ev.get("query_text") or "").split())
+                if phrase:
+                    bucket = query_stats.setdefault(
+                        phrase.casefold(),
+                        {"query": phrase, "search_count": 0, "total_searches": 0, "last_seen": None, "department": dept},
                     )
-                    qb["search_count"] += 1
-                    if ts > qb["last_seen"]:
-                        qb["last_seen"] = ts
+                    bucket["total_searches"] += 1
+                    if failed:
+                        bucket["search_count"] += 1
+                        if bucket["last_seen"] is None or ts > bucket["last_seen"]:
+                            bucket.update(query=phrase, last_seen=ts, department=dept)
 
         aid = ev.get("asset_id")
         if aid and et in ("dashboard_open", "workspace_open", "dictionary_handoff"):
@@ -205,10 +208,12 @@ def get_utilization_insights(days: int = 30) -> dict[str, Any]:
             {
                 "query": z["query"],
                 "search_count": z["search_count"],
+                "total_searches": z["total_searches"],
                 "last_seen": z["last_seen"].isoformat(),
                 "department": z["department"],
             }
-            for z in zero_queries.values()
+            for z in query_stats.values()
+            if z["last_seen"] is not None
         ),
         key=lambda x: (x["search_count"], x["last_seen"]),
         reverse=True,
