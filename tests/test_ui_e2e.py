@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -14,6 +15,7 @@ from src.db import (
     read_table_merged,
 )
 from src.services.admin_audit import list_admin_audit
+from src.services.dd_client import DatasetPage
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = str(ROOT / "app.py")
@@ -157,6 +159,53 @@ def test_end_to_end_finance_user_overview_workspaces_search_and_assistant(client
     next(b for b in at.button if b.key == "platform_sign_out").click().run()
     assert not at.exception
     assert at.session_state["portal_user_persona"] is None
+
+
+def test_tables_only_search_skips_power_bi_lookups(client):
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+    at.button(key="platform_nav_search").click().run()
+    at.button(key="search_scope_pill_tables").click().run()
+
+    with patch("src.ui.search.list_authorized_workspaces") as workspaces, patch(
+        "src.ui.search.list_authorized_dashboards"
+    ) as dashboards:
+        at.text_input(key="search_query_input").set_value("encumbrance").run()
+
+    assert not at.exception
+    workspaces.assert_not_called()
+    dashboards.assert_not_called()
+    assert any(button.key == "srch_def_research_org.finance.encumbrances" for button in at.button)
+
+
+def test_dataset_search_pages_and_counts_dictionary_results(client, monkeypatch):
+    async def fetch_page(query, groups, *, offset, limit, **kwargs):
+        assert "finance_group" in groups
+        size = 28 if query.lower() == "revenue" else 1
+        return DatasetPage([
+            {"full_name": f"research_org.finance.revenue_{index}", "match_type": "Column", "name": "revenue_amount"}
+            for index in range(offset, min(offset + limit, size))
+        ], size)
+
+    monkeypatch.setattr("src.ui.search.search_table_page", fetch_page)
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+    at.button(key="platform_nav_search").click().run()
+    at.button(key="search_scope_pill_tables").click().run()
+
+    def visible_datasets():
+        return [button.key for button in at.button if (button.key or "").startswith("srch_def_")]
+
+    at.text_input(key="search_query_input").set_value("revenue").run()
+    assert len(visible_datasets()) == 25
+    assert any("1–25 of 28" in caption.value for caption in at.caption)
+    assert any("Matching column · revenue_amount" == caption.value for caption in at.caption)
+    at.button(key="search_dataset_next").click().run()
+    assert visible_datasets() == [f"srch_def_research_org.finance.revenue_{index}" for index in range(25, 28)]
+    assert any("26–28 of 28" in caption.value for caption in at.caption)
+    at.text_input(key="search_query_input").set_value("new query").run()
+    assert visible_datasets() == ["srch_def_research_org.finance.revenue_0"]
+    assert not at.exception
 
 
 def test_admin_role_simulator_and_telemetry_suppression(client):
@@ -430,3 +479,103 @@ def test_theme_persists_across_signin_tabs_and_signout(client):
     _assert_theme(at, "light", "#FAF7F0")
     at.button(key="platform_sign_out").click().run()
     _assert_theme(at, "light", "#FAF7F0")
+
+
+def test_app_title_consistent_across_signin_tabs_and_locales(client):
+    """App title and page title must stay consistent across EN/FR, Sign-In, and Signed-In tabs."""
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert not at.exception
+
+    def _html_dump() -> str:
+        return "\n".join(str(getattr(h.proto, "body", "")) for h in at.get("html"))
+
+    # EN Sign-In: consistent "Data Portal" in header, wordmark, <title>, and footer, with no "Home" pill
+    en_signin_html = _html_dump()
+    assert "<strong>Data Portal</strong>" in en_signin_html
+    assert "platform-brand-pill" not in en_signin_html
+    assert 'parentDoc.title = "Data Portal"' in en_signin_html
+    assert "Power BI & Data Dictionary" not in en_signin_html
+    assert "Data Portal — Your organization&#x27;s home" in en_signin_html
+
+    # FR Sign-In: localized consistently as "Portail de données"
+    at.button(key="platform_lang_fr").click().run()
+    assert not at.exception
+    fr_signin_html = _html_dump()
+    assert "<strong>Portail de donn" in fr_signin_html
+    assert "Portail de donn\\u00e9es" in fr_signin_html
+    assert "Portail de données — L&#x27;espace central" in fr_signin_html
+
+    # Signed-In EN: header home button label + "<Tab> — Data Portal"
+    at.button(key="platform_lang_en").click().run()
+    at.button(key="platform_persona_admin").click().run()
+    assert not at.exception
+    assert next(b for b in at.button if b.key == "platform_brand_home_btn").label == "Data Portal"
+    assert "Home \\u2014 Data Portal" in _html_dump()
+
+    at.button(key="platform_nav_workspaces").click().run()
+    assert "Dashboards \\u2014 Data Portal" in _html_dump()
+
+    # Signed-In FR: header home button label + "<Onglet> — Portail de données" + footer companion
+    at.button(key="platform_lang_fr").click().run()
+    assert not at.exception
+    assert next(b for b in at.button if b.key == "platform_brand_home_btn").label == "Portail de données"
+    fr_ws_html = _html_dump()
+    assert "Tableaux de bord \\u2014 Portail de donn\\u00e9es" in fr_ws_html
+    assert "Dictionnaire de données" in fr_ws_html
+
+
+def test_guided_helper_goal_layouts_autorun_and_recovery(client):
+    """Guided Helper adapts prompt, auto-runs on goal/chip switch, tailors result layouts, and offers recovery."""
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+    at.button(key="platform_nav_assistant").click().run()
+    assert not at.exception
+
+    # Default goal is kpi_dashboard: clicking suggestion chip 1 auto-runs lookup
+    assert at.button(key="assistant_submit_btn").label == "Find matching reports"
+    at.button(key="assistant_example_1").click().run()
+    assert not at.exception
+    res_kpi = at.session_state["portal_assistant_result"]
+    assert res_kpi is not None and res_kpi["intent"] == "kpi_dashboard"
+
+    # Switching Goal to table_definition auto-reruns and renders datasets first with primary Definition button
+    at.button(key="assistant_intent_card_table_definition").click().run()
+    assert not at.exception
+    assert at.button(key="assistant_submit_btn").label == "Find metric definitions"
+    res_def = at.session_state["portal_assistant_result"]
+    assert res_def["intent"] == "table_definition"
+    assert any(b.key.startswith("asst_def_tbl_") for b in at.button)
+
+    # Switching Goal to lineage_trace renders connected lineage cards & source connectors
+    at.button(key="assistant_intent_card_lineage_trace").click().run()
+    assert not at.exception
+    assert at.button(key="assistant_submit_btn").label == "Trace data lineage"
+    html_dump = "\n".join(str(getattr(h.proto, "body", "")) for h in at.get("html"))
+    assert "portal-lineage-connector" in html_dump
+
+    # Switching Goal to access_help renders steward cards
+    at.button(key="assistant_intent_card_access_help").click().run()
+    assert not at.exception
+    assert at.button(key="assistant_submit_btn").label == "Check access & stewards"
+    res_acc = at.session_state["portal_assistant_result"]
+    assert res_acc["intent"] == "access_help"
+    assert len(res_acc["stewards"]) >= 1
+
+    # Strict domain filter with non-matching query renders recovery actions -> click Search across all areas
+    at.text_area(key="assistant_question_input").set_value("nonexistent_it_metric_999").run()
+    at.button(key="assistant_dom_IT").click().run()
+    assert not at.exception
+    assert at.session_state["portal_assistant_result"]["domain"] == "IT"
+    assert any(b.key == "assistant_recover_all_areas" for b in at.button)
+    assert any(b.key == "assistant_recover_search" for b in at.button)
+    at.button(key="assistant_recover_all_areas").click().run()
+    assert not at.exception
+    assert at.session_state["portal_assistant_domain"] == ""
+
+    # Switching into French translates guidance & runs accented chip cleanly
+    at.button(key="platform_lang_fr").click().run()
+    at.button(key="assistant_intent_card_kpi_dashboard").click().run()
+    at.button(key="assistant_example_1").click().run()
+    assert not at.exception
+    assert at.session_state["portal_assistant_result"]["dashboards"]
+    assert "Ouvrez" in at.session_state["portal_assistant_result"]["summary"]

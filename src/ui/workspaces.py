@@ -226,6 +226,70 @@ def _render_dashboard_card(
                 st.rerun()
 
 
+def _render_domain_filter_pills(domains: list[str], *, locale: str) -> str:
+    """Render clickable domain filter pills and return the active domain filter."""
+    domain_options = ["all"] + domains
+    cur_dom = st.session_state.get("portal_domain_filter", "all")
+    if cur_dom not in domain_options:
+        cur_dom = "all"
+        st.session_state["portal_domain_filter"] = "all"
+
+    with st.container(key="portal_domain_pills", horizontal=True, gap="small"):
+        for dom in domain_options:
+            lbl = t("workspaces.all_domains", locale=locale) if dom == "all" else format_domain(dom, locale=locale)
+            if st.button(
+                lbl,
+                key=f"ws_dom_pill_{dom}",
+                type="primary" if cur_dom == dom else "secondary",
+            ):
+                st.session_state["portal_domain_filter"] = dom
+                st.session_state["portal_workspace_filter"] = None
+                st.rerun()
+    return cur_dom
+
+
+def _render_card_grid(items: list[dict[str, Any]], render_fn, *, empty_key: str, locale: str) -> None:
+    """Render items in a responsive 2-column grid with an empty-state caption fallback."""
+    if not items:
+        st.caption(t(empty_key, locale=locale))
+        return
+    for i in range(0, len(items), 2):
+        cols = st.columns(2, gap="medium")
+        for col, item in zip(cols, items[i : i + 2]):
+            with col:
+                render_fn(item)
+
+
+def _render_user_access_requests(user: AuthenticatedUser, *, locale: str) -> None:
+    """Render the user's submitted access requests inside an expander when non-empty."""
+    my_reqs = list_access_requests(user_oid=user.oid)
+    if not my_reqs:
+        return
+    with st.expander(t("admin.requests_tab", locale=locale), expanded=False):
+        headers = [
+            t("admin.col_asset", locale=locale),
+            t("admin.col_justification", locale=locale),
+            t("admin.col_status", locale=locale),
+        ]
+        rows = []
+        for req in my_reqs:
+            atype = str(req.get("asset_type") or "workspace")
+            aid = str(req.get("asset_id") or "")
+            rstatus = str(req.get("status") or "pending")
+            variant = "granted" if rstatus == "approved" else ("restricted" if rstatus == "pending" else "accent")
+            rows.append(
+                [
+                    {
+                        "text": str(req.get("asset_name") or aid),
+                        "subtext": f"{t(f'shelf.asset.{atype}', locale=locale)} · {aid}",
+                    },
+                    str(req.get("justification") or "—"),
+                    {"badge": (t(f"admin.status_{rstatus}", locale=locale), variant, None)},
+                ]
+            )
+        render_editorial_table(headers, rows)
+
+
 def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Dashboards & Workspaces with domain pills, responsive 2-col cards, and modal dialogs."""
     render_section_header(
@@ -254,23 +318,7 @@ def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     )
 
     domains = sorted({w["domain"] for w in all_workspaces} | {d["domain"] for d in all_dashboards})
-    domain_options = ["all"] + domains
-    cur_dom = st.session_state.get("portal_domain_filter", "all")
-    if cur_dom not in domain_options:
-        cur_dom = "all"
-        st.session_state["portal_domain_filter"] = "all"
-
-    with st.container(key="portal_domain_pills", horizontal=True, gap="small"):
-        for dom in domain_options:
-            lbl = t("workspaces.all_domains", locale=locale) if dom == "all" else format_domain(dom, locale=locale)
-            if st.button(
-                lbl,
-                key=f"ws_dom_pill_{dom}",
-                type="primary" if cur_dom == dom else "secondary",
-            ):
-                st.session_state["portal_domain_filter"] = dom
-                st.session_state["portal_workspace_filter"] = None
-                st.rerun()
+    cur_dom = _render_domain_filter_pills(domains, locale=locale)
 
     ws_filter = st.session_state.get("portal_workspace_filter")
     workspaces = [w for w in all_workspaces if cur_dom == "all" or w["domain"] == cur_dom]
@@ -282,60 +330,27 @@ def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     ]
 
     render_eyebrow(t("workspaces.workspaces_heading", locale=locale, count=format_number_locale(len(workspaces), locale=locale)))
-    if not workspaces:
-        st.caption(t("search.empty_title", locale=locale))
-    for i in range(0, len(workspaces), 2):
-        cols = st.columns(2, gap="medium")
-        for col, ws in zip(cols, workspaces[i : i + 2]):
-            with col:
-                _render_workspace_card(user, ws, ws_filter=ws_filter, locale=locale)
+    _render_card_grid(
+        workspaces,
+        lambda ws: _render_workspace_card(user, ws, ws_filter=ws_filter, locale=locale),
+        empty_key="search.empty_title",
+        locale=locale,
+    )
 
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
         render_eyebrow(t("workspaces.dashboards_heading", locale=locale, count=format_number_locale(len(dashboards), locale=locale)))
-        if ws_filter:
-            if st.button(
-                t("workspaces.clear_workspace_filter", locale=locale),
-                key="ws_clear_filter",
-                icon=material_icon("x"),
-            ):
-                st.session_state["portal_workspace_filter"] = None
-                st.rerun()
+        if ws_filter and st.button(
+            t("workspaces.clear_workspace_filter", locale=locale),
+            key="ws_clear_filter",
+            icon=material_icon("x"),
+        ):
+            st.session_state["portal_workspace_filter"] = None
+            st.rerun()
 
-    if not dashboards:
-        st.caption(t("overview.no_featured", locale=locale))
-    for i in range(0, len(dashboards), 2):
-        cols = st.columns(2, gap="medium")
-        for col, db in zip(cols, dashboards[i : i + 2]):
-            with col:
-                _render_dashboard_card(user, db, locale=locale)
-
-    my_reqs = list_access_requests(user_oid=user.oid)
-    if my_reqs:
-        with st.expander(t("admin.requests_tab", locale=locale), expanded=False):
-            headers = [
-                t("admin.col_asset", locale=locale),
-                t("admin.col_justification", locale=locale),
-                t("admin.col_status", locale=locale),
-            ]
-            rows = []
-            for req in my_reqs:
-                atype = str(req.get("asset_type") or "workspace")
-                aid = str(req.get("asset_id") or "")
-                rstatus = str(req.get("status") or "pending")
-                rows.append(
-                    [
-                        {
-                            "text": str(req.get("asset_name") or aid),
-                            "subtext": f"{t(f'shelf.asset.{atype}', locale=locale)} · {aid}",
-                        },
-                        str(req.get("justification") or "—"),
-                        {
-                            "badge": (
-                                t(f"admin.status_{rstatus}", locale=locale),
-                                "granted" if rstatus == "approved" else ("restricted" if rstatus == "pending" else "accent"),
-                                None,
-                            )
-                        },
-                    ]
-                )
-            render_editorial_table(headers, rows)
+    _render_card_grid(
+        dashboards,
+        lambda db: _render_dashboard_card(user, db, locale=locale),
+        empty_key="overview.no_featured",
+        locale=locale,
+    )
+    _render_user_access_requests(user, locale=locale)

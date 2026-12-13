@@ -173,6 +173,16 @@ def test_streamlit_locale_and_theme_toggle_preserves_state(client):
     assert at.session_state["portal_tab"] == "search"
     assert PortalThemePreferences("default:mock-oid-admin").load() == "light"
 
+    # A different app can update Redis for the same account while Portal is open.
+    from src.db import shared_theme_preferences
+
+    prefs = shared_theme_preferences("mock-oid-admin")
+    assert prefs.load() == "light"
+    prefs.save("system")
+    at.run()
+    assert at.session_state["_platform_theme_mode"] == "system"
+    assert at.session_state["portal_tab"] == "search"
+
 
 def test_business_definition_dialog_wcag_portal_styling(client):
     """Opening Business data definition in Light mode mounts portal dialog CSS without black-on-black trap."""

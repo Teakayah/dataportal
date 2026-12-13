@@ -291,17 +291,48 @@ def _render_featured(
                 )
 
 
-def _render_shelf(
+def _render_shelf_asset_action(
+    user: AuthenticatedUser,
+    asset_type: str,
+    asset_id: str,
+    asset: dict[str, Any],
+    label: str,
+    *,
+    btn_key: str,
+    help_text: str | None = None,
+) -> None:
+    """Render an open-modal or tracked external link button for a shelf asset."""
+    if asset_type == "table":
+        st.button(
+            label,
+            key=btn_key,
+            help=help_text,
+            icon=material_icon("book"),
+            on_click=_open_table_modal,
+            args=(asset_id,),
+        )
+        return
+    url_field = "embed_or_deep_url" if asset_type == "dashboard" else "workspace_url"
+    tracked = tracked_asset_url(
+        asset_type,
+        asset_id,
+        asset.get(url_field),
+        is_simulating=user.is_simulating,
+    )
+    if tracked:
+        st.link_button(label, tracked, icon=material_icon("external"))
+    else:
+        st.text(label, width="content")
+
+
+def _render_shelf_pins(
     user: AuthenticatedUser,
     pins: list[dict[str, Any]],
-    recents: list[dict[str, Any]],
-    workspaces: dict[str, dict[str, Any]],
-    dashboards: dict[str, dict[str, Any]],
-    tables: dict[str, dict[str, Any]],
+    by_type: dict[str, dict[str, dict[str, Any]]],
     *,
     locale: str,
 ) -> None:
-    by_type = {"workspace": workspaces, "dashboard": dashboards, "table": tables}
+    """Render pinned assets drawer on the right shelf."""
     visible_pins = [item for item in pins if item["asset_id"] in by_type.get(item["asset_type"], {})]
     with st.container(key="portal_card_shelf_pins"):
         render_drawer_header(
@@ -319,37 +350,15 @@ def _render_shelf(
             with st.container(key=f"portal_shelf_{atype}_{aid}"):
                 st.html(badge_html(t(f"shelf.asset.{atype}", locale=locale), variant="info"))
                 with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-                    if atype == "table":
-                        st.button(
-                            title,
-                            key=f"pin_open_{atype}_{aid}",
-                            help=aid,
-                            icon=material_icon("book"),
-                            on_click=_open_table_modal,
-                            args=(aid,),
-                        )
-                    elif atype == "dashboard":
-                        tracked = tracked_asset_url(
-                            "dashboard",
-                            aid,
-                            asset.get("embed_or_deep_url"),
-                            is_simulating=user.is_simulating,
-                        )
-                        if tracked:
-                            st.link_button(title, tracked, icon=material_icon("external"))
-                        else:
-                            st.text(title, width="content")
-                    elif atype == "workspace":
-                        tracked = tracked_asset_url(
-                            "workspace",
-                            aid,
-                            asset.get("workspace_url"),
-                            is_simulating=user.is_simulating,
-                        )
-                        if tracked:
-                            st.link_button(title, tracked, icon=material_icon("external"))
-                        else:
-                            st.text(title, width="content")
+                    _render_shelf_asset_action(
+                        user,
+                        atype,
+                        aid,
+                        asset,
+                        title,
+                        btn_key=f"pin_open_{atype}_{aid}",
+                        help_text=aid if atype == "table" else None,
+                    )
                     st.button(
                         "",
                         key=f"pin_rm_{atype}_{aid}",
@@ -360,6 +369,15 @@ def _render_shelf(
                         kwargs={"locale": locale},
                     )
 
+
+def _render_shelf_definitions(
+    user: AuthenticatedUser,
+    pins: list[dict[str, Any]],
+    tables: dict[str, dict[str, Any]],
+    *,
+    locale: str,
+) -> None:
+    """Render featured department table definitions on the right shelf."""
     department = format_department(user.department, locale=locale)
     dept_tables = [
         name
@@ -367,33 +385,43 @@ def _render_shelf(
         if str(table.get("domain") or "").casefold() == user.department.casefold()
     ]
     display_tables = sorted(dept_tables or tables.keys())[:5]
-    if display_tables:
-        with st.container(key="portal_card_shelf_defs"):
-            render_eyebrow(t("shelf.definitions_title", locale=locale, department=department), icon="book")
-            st.caption(t("shelf.definitions_help", locale=locale))
-            pinned_table_ids = {p["asset_id"] for p in pins if p["asset_type"] == "table"}
-            for name in display_tables:
-                is_tbl_pinned = name in pinned_table_ids
-                with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-                    st.button(
-                        format_table_title(name),
-                        key=f"ov_definition_{name}",
-                        help=str(tables[name].get("table_description") or name),
-                        icon=material_icon("book"),
-                        on_click=_open_table_modal,
-                        args=(name,),
-                    )
-                    st.button(
-                        "",
-                        key=f"ov_def_pin_{name}",
-                        help=t("shelf.unpin" if is_tbl_pinned else "shelf.pin", locale=locale, item=format_table_title(name)),
-                        icon=material_icon("pin"),
-                        type="primary" if is_tbl_pinned else "secondary",
-                        on_click=_toggle_pin,
-                        args=(user, "table", name, is_tbl_pinned),
-                        kwargs={"locale": locale},
-                    )
+    if not display_tables:
+        return
+    with st.container(key="portal_card_shelf_defs"):
+        render_eyebrow(t("shelf.definitions_title", locale=locale, department=department), icon="book")
+        st.caption(t("shelf.definitions_help", locale=locale))
+        pinned_table_ids = {p["asset_id"] for p in pins if p["asset_type"] == "table"}
+        for name in display_tables:
+            is_tbl_pinned = name in pinned_table_ids
+            with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                st.button(
+                    format_table_title(name),
+                    key=f"ov_definition_{name}",
+                    help=str(tables[name].get("table_description") or name),
+                    icon=material_icon("book"),
+                    on_click=_open_table_modal,
+                    args=(name,),
+                )
+                st.button(
+                    "",
+                    key=f"ov_def_pin_{name}",
+                    help=t("shelf.unpin" if is_tbl_pinned else "shelf.pin", locale=locale, item=format_table_title(name)),
+                    icon=material_icon("pin"),
+                    type="primary" if is_tbl_pinned else "secondary",
+                    on_click=_toggle_pin,
+                    args=(user, "table", name, is_tbl_pinned),
+                    kwargs={"locale": locale},
+                )
 
+
+def _render_shelf_recents(
+    user: AuthenticatedUser,
+    recents: list[dict[str, Any]],
+    by_type: dict[str, dict[str, dict[str, Any]]],
+    *,
+    locale: str,
+) -> None:
+    """Render recently viewed assets on the right shelf."""
     visible_recents = [item for item in recents if item["asset_id"] in by_type.get(item["asset_type"], {})]
     with st.container(key="portal_card_shelf_recent"):
         render_eyebrow(t("overview.recent_title", locale=locale), icon="clock")
@@ -405,36 +433,30 @@ def _render_shelf(
             name = format_table_title(asset_id) if asset_type == "table" else asset["name"]
             with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
                 st.html(badge_html(t(f"shelf.asset.{asset_type}", locale=locale)), width="content")
-                if asset_type == "table":
-                    st.button(
-                        name,
-                        key=f"ov_rec_{asset_type}_{asset_id}",
-                        icon=material_icon("book"),
-                        on_click=_open_table_modal,
-                        args=(asset_id,),
-                    )
-                elif asset_type == "dashboard":
-                    tracked = tracked_asset_url(
-                        "dashboard",
-                        asset_id,
-                        asset.get("embed_or_deep_url"),
-                        is_simulating=user.is_simulating,
-                    )
-                    if tracked:
-                        st.link_button(name, tracked, icon=material_icon("external"))
-                    else:
-                        st.text(name, width="content")
-                elif asset_type == "workspace":
-                    tracked = tracked_asset_url(
-                        "workspace",
-                        asset_id,
-                        asset.get("workspace_url"),
-                        is_simulating=user.is_simulating,
-                    )
-                    if tracked:
-                        st.link_button(name, tracked, icon=material_icon("external"))
-                    else:
-                        st.text(name, width="content")
+                _render_shelf_asset_action(
+                    user,
+                    asset_type,
+                    asset_id,
+                    asset,
+                    name,
+                    btn_key=f"ov_rec_{asset_type}_{asset_id}",
+                )
+
+
+def _render_shelf(
+    user: AuthenticatedUser,
+    pins: list[dict[str, Any]],
+    recents: list[dict[str, Any]],
+    workspaces: dict[str, dict[str, Any]],
+    dashboards: dict[str, dict[str, Any]],
+    tables: dict[str, dict[str, Any]],
+    *,
+    locale: str,
+) -> None:
+    by_type = {"workspace": workspaces, "dashboard": dashboards, "table": tables}
+    _render_shelf_pins(user, pins, by_type, locale=locale)
+    _render_shelf_definitions(user, pins, tables, locale=locale)
+    _render_shelf_recents(user, recents, by_type, locale=locale)
 
 
 def render_overview(user: AuthenticatedUser, *, locale: str) -> None:

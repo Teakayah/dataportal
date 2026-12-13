@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
@@ -23,64 +24,94 @@ def is_valid_table_segment(segment: str) -> bool:
     return bool(segment and _IDENT_RE.fullmatch(segment) and ".." not in segment)
 
 
-def _query_local_uc_tables(
-    effective_groups: list[str],
-    pinned_ids: Optional[set[str]] = None,
-    search_query: Optional[str] = None,
-) -> list[dict[str, Any]]:
-    """Query authorized Unity Catalog tables from shared ``dict.duckdb`` (RO) or local RO snapshot."""
-    pinned = pinned_ids or set()
-    ph, params = _group_placeholders(effective_groups)
-    catalog_path = get_duckdb_catalog_path()
-
-    if Path(catalog_path).exists():
+def _query_duckdb_uc_tables(
+    catalog_path: str,
+    ph: str,
+    params: list[Any],
+    pinned: set[str],
+    search_query: Optional[str],
+) -> Optional[list[dict[str, Any]]]:
+    """Query shared read-only ``dict.duckdb`` if present; return None to fall back."""
+    if not Path(catalog_path).exists():
+        return None
+    try:
+        ro_conn = duckdb.connect(catalog_path, read_only=True)
         try:
-            ro_conn = duckdb.connect(catalog_path, read_only=True)
-            try:
-                has_tbl = ro_conn.execute(
-                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'tables_metadata'"
-                ).fetchone()[0]
-                if has_tbl:
-                    q_filter = ""
-                    q_params = list(params)
-                    if search_query:
-                        like = f"%{search_query.lower()}%"
-                        q_filter = (
-                            "AND (LOWER(m.full_name) LIKE ? OR LOWER(COALESCE(m.comment, '')) LIKE ? "
-                            "OR LOWER(m.schema_name) LIKE ?)"
-                        )
-                        q_params.extend([like, like, like])
-                    rows = ro_conn.execute(
-                        # The permission filter uses placeholders; query text and groups are bound.
-                        f"SELECT DISTINCT m.full_name, m.catalog_name, m.schema_name, m.table_name, "  # nosec B608
-                        f"m.comment, m.table_type, m.updated_at FROM tables_metadata m "
-                        f"JOIN permissions_cache p ON m.full_name = p.table_full_name "
-                        f"WHERE (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS') "
-                        f"{q_filter} ORDER BY m.full_name LIMIT 200",
-                        q_params,
-                    ).fetchall()
-                    return [
-                        {
-                            "full_name": r[0],
-                            "catalog_name": r[1],
-                            "schema_name": r[2],
-                            "table_name": r[3],
-                            "table_description": r[4] or "",
-                            "table_type": r[5] or "TABLE",
-                            "dq_score": "—",
-                            "dq_status": "PASS",
-                            "steward_email": "data.steward@research-org.ca",
-                            "domain": str(r[2]).title(),
-                            "updated_at": str(r[6]) if r[6] else None,
-                            "is_pinned": r[0] in pinned,
-                        }
-                        for r in rows
-                    ]
-            finally:
-                ro_conn.close()
-        except Exception as exc:
-            logger.warning("Shared dict.duckdb lookup failed (%s); falling back to demo UC tables.", exc)
+            has_tbl = ro_conn.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'tables_metadata'"
+            ).fetchone()[0]
+            if not has_tbl:
+                return None
+            q_filter = ""
+            q_params = list(params)
+            if search_query:
+                like = f"%{search_query.lower()}%"
+                q_filter = (
+                    "AND (LOWER(m.full_name) LIKE ? OR LOWER(COALESCE(m.comment, '')) LIKE ? "
+                    "OR LOWER(m.schema_name) LIKE ?)"
+                )
+                q_params.extend([like, like, like])
+            rows = ro_conn.execute(
+                # The permission filter uses placeholders; query text and groups are bound.
+                f"SELECT DISTINCT m.full_name, m.catalog_name, m.schema_name, m.table_name, "  # nosec B608
+                f"m.comment, m.table_type, m.updated_at FROM tables_metadata m "
+                f"JOIN permissions_cache p ON m.full_name = p.table_full_name "
+                f"WHERE (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS') "
+                f"{q_filter} ORDER BY m.full_name LIMIT 200",
+                q_params,
+            ).fetchall()
+            return [
+                {
+                    "full_name": r[0],
+                    "catalog_name": r[1],
+                    "schema_name": r[2],
+                    "table_name": r[3],
+                    "table_description": r[4] or "",
+                    "table_type": r[5] or "TABLE",
+                    "dq_score": "—",
+                    "dq_status": "PASS",
+                    "steward_email": "data.steward@research-org.ca",
+                    "domain": str(r[2]).title(),
+                    "updated_at": str(r[6]) if r[6] else None,
+                    "is_pinned": r[0] in pinned,
+                }
+                for r in rows
+            ]
+        finally:
+            ro_conn.close()
+    except Exception as exc:
+        logger.warning("Shared dict.duckdb lookup failed (%s); falling back to demo UC tables.", exc)
+        return None
 
+
+def _demo_table_matches_needle(
+    table: dict[str, Any],
+    full_name: str,
+    needle: str,
+    cols_by_table: dict[str, list[dict[str, Any]]],
+) -> bool:
+    """Return True if a demo UC table or any of its columns match ``needle``."""
+    if not needle:
+        return True
+    if (
+        needle in full_name.lower()
+        or needle in str(table.get("table_description") or "").lower()
+        or needle in str(table.get("domain") or "").lower()
+    ):
+        return True
+    return any(
+        needle in str(c.get("column_name") or "").lower()
+        or needle in str(c.get("description") or "").lower()
+        for c in cols_by_table.get(full_name, [])
+    )
+
+
+def _query_demo_uc_tables(
+    effective_groups: list[str],
+    pinned: set[str],
+    search_query: Optional[str],
+) -> list[dict[str, Any]]:
+    """Query demo UC fixture tables when shared ``dict.duckdb`` is absent."""
     caller = {g for g in effective_groups if g} | {"SELECT_ALL_USERS"}
     allowed_names = {
         str(p.get("table_full_name") or "")
@@ -99,21 +130,8 @@ def _query_local_uc_tables(
     results: list[dict[str, Any]] = []
     for t in read_ro_table("demo_uc_tables"):
         fn = str(t.get("full_name") or "")
-        if fn not in allowed_names:
+        if fn not in allowed_names or not _demo_table_matches_needle(t, fn, needle, cols_by_table):
             continue
-        if needle:
-            in_table = (
-                needle in fn.lower()
-                or needle in str(t.get("table_description") or "").lower()
-                or needle in str(t.get("domain") or "").lower()
-            )
-            in_cols = any(
-                needle in str(c.get("column_name") or "").lower()
-                or needle in str(c.get("description") or "").lower()
-                for c in cols_by_table.get(fn, [])
-            )
-            if not (in_table or in_cols):
-                continue
         results.append(
             {
                 "full_name": fn,
@@ -132,6 +150,22 @@ def _query_local_uc_tables(
         )
     results.sort(key=lambda r: r["full_name"])
     return results
+
+
+def _query_local_uc_tables(
+    effective_groups: list[str],
+    pinned_ids: Optional[set[str]] = None,
+    search_query: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Query authorized Unity Catalog tables from shared ``dict.duckdb`` (RO) or local RO snapshot."""
+    pinned = pinned_ids or set()
+    ph, params = _group_placeholders(effective_groups)
+    duckdb_rows = _query_duckdb_uc_tables(
+        get_duckdb_catalog_path(), ph, list(params), pinned, search_query
+    )
+    if duckdb_rows is not None:
+        return duckdb_rows
+    return _query_demo_uc_tables(effective_groups, pinned, search_query)
 
 
 async def list_authorized_tables(
@@ -165,6 +199,58 @@ async def list_authorized_tables(
     return _query_local_uc_tables(effective_groups, pinned_ids=pinned)
 
 
+@dataclass(frozen=True)
+class DatasetPage:
+    results: list[dict[str, Any]]
+    total_count: int
+
+
+async def search_table_page(
+    query: str,
+    effective_groups: list[str],
+    bearer_token: Optional[str] = None,
+    is_simulating: bool = False,
+    pinned_ids: Optional[set[str]] = None,
+    *,
+    offset: int = 0,
+    limit: int = 25,
+) -> DatasetPage | None:
+    """Page through Dictionary results, or the local catalog in standalone mode."""
+    dd_api = get_dd_api_url()
+    pinned = pinned_ids or set()
+    if dd_api and bearer_token and not is_simulating:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(
+                    f"{dd_api}/api/v1/search/datasets",
+                    params={"q": query, "offset": offset, "limit": limit},
+                    headers={"Authorization": f"Bearer {bearer_token}"},
+                )
+                resp.raise_for_status()
+                page = resp.json()
+                rows = []
+                for result in page["results"]:
+                    full_name = result["full_name"]
+                    catalog, schema, table = full_name.split(".", maxsplit=2)
+                    rows.append({
+                        **result,
+                        "catalog_name": result.get("catalog_name") or catalog,
+                        "schema_name": result.get("schema_name") or schema,
+                        "table_name": result.get("table_name") or table,
+                        "table_description": result.get("table_description") or "",
+                        "domain": result.get("domain") or schema.title(),
+                        "is_pinned": full_name in pinned,
+                    })
+                return DatasetPage(rows, int(page["total_count"]))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            logger.debug("Dictionary dataset search unavailable (%s).", type(exc).__name__)
+
+    if dictionary_api_required():
+        return None
+    results = _query_local_uc_tables(effective_groups, pinned_ids=pinned, search_query=query)
+    return DatasetPage(results[offset:offset + limit], len(results))
+
+
 async def search_tables(
     query: str,
     effective_groups: list[str],
@@ -174,44 +260,11 @@ async def search_tables(
     *,
     report_unavailable: bool = False,
 ) -> list[dict[str, Any]] | None:
-    """Search authorized tables and optionally distinguish an unavailable index from a miss."""
-    dd_api = get_dd_api_url()
-    pinned = pinned_ids or set()
-    if dd_api and bearer_token and not is_simulating:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(
-                    f"{dd_api}/api/v1/search",
-                    params={"q": query},
-                    headers={"Authorization": f"Bearer {bearer_token}"},
-                )
-                if resp.status_code == 200:
-                    results = resp.json()
-                    seen: dict[str, dict[str, Any]] = {}
-                    for r in results:
-                        fn = r.get("full_name", "")
-                        if fn and fn not in seen:
-                            parts = fn.split(".")
-                            seen[fn] = {
-                                "full_name": fn,
-                                "catalog_name": r.get("catalog_name") or (parts[0] if len(parts) == 3 else "research_org"),
-                                "schema_name": r.get("schema_name") or (parts[1] if len(parts) == 3 else "default"),
-                                "table_name": r.get("table_name") or (parts[2] if len(parts) == 3 else fn),
-                                "table_description": r.get("description") or "",
-                                "table_type": r.get("match_type", "Table"),
-                                "dq_score": r.get("dq_score") or "",
-                                "dq_status": r.get("dq_status"),
-                                "steward_email": r.get("steward_email"),
-                                "domain": r.get("domain") or (parts[1].title() if len(parts) == 3 else ""),
-                                "is_pinned": fn in pinned,
-                            }
-                    return list(seen.values())
-        except Exception as exc:
-            logger.debug("dd-api search unreachable (%s), using local Unity Catalog cache.", exc)
-
-    if dictionary_api_required():
+    """Return the first page through the existing list-returning search interface."""
+    page = await search_table_page(query, effective_groups, bearer_token, is_simulating, pinned_ids, limit=50)
+    if page is None:
         return None if report_unavailable else []
-    return _query_local_uc_tables(effective_groups, pinned_ids=pinned, search_query=query)
+    return page.results
 
 
 async def get_table_detail(

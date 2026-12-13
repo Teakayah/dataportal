@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any, Optional
 
 import httpx
@@ -40,12 +41,65 @@ _SYNONYMS: dict[str, list[str]] = {
     "pipeline": ["pipelines", "etl", "sync", "lineage", "it"],
     "pipelines": ["pipeline", "etl", "sync", "lineage", "it"],
     "okr": ["kpi", "scorecard", "enterprise", "organizational"],
+    # French -> English domain synonyms (applied after accent folding)
+    "subvention": ["grant", "grants", "award", "awards", "funding", "finance"],
+    "subventions": ["grant", "grants", "award", "awards", "funding", "finance"],
+    "engagement": ["encumbrance", "encumbrances", "committed", "budget", "finance"],
+    "engagements": ["encumbrance", "encumbrances", "committed", "budget", "finance"],
+    "budgetaire": ["budget", "variance", "period", "finance"],
+    "budgetaires": ["budget", "variance", "period", "finance"],
+    "periode": ["period", "periods", "budget", "finance"],
+    "periodes": ["period", "periods", "budget", "finance"],
+    "ecart": ["variance", "budget", "finance"],
+    "effectif": ["headcount", "employees", "positions", "fte", "hr"],
+    "effectifs": ["headcount", "employees", "positions", "fte", "hr"],
+    "employe": ["employee", "employees", "headcount", "hr"],
+    "employes": ["employee", "employees", "headcount", "hr"],
+    "salaire": ["salary", "compensation", "bands", "payroll", "hr"],
+    "salaires": ["salary", "compensation", "bands", "payroll", "hr"],
+    "salariale": ["salary", "compensation", "bands", "payroll", "hr"],
+    "salariales": ["salary", "compensation", "bands", "payroll", "hr"],
+    "echelle": ["bands", "salary", "compensation", "hr"],
+    "echelles": ["bands", "salary", "compensation", "hr"],
+    "remuneration": ["compensation", "salary", "bands", "payroll", "hr"],
+    "paie": ["payroll", "salary", "compensation", "hr"],
+    "recherche": ["research", "project", "projects", "grant", "experiments"],
+    "projet": ["project", "projects", "research", "grant"],
+    "projets": ["project", "projects", "research", "grant"],
+    "demande": ["application", "applications", "request", "grant"],
+    "demandes": ["application", "applications", "request", "grant"],
+    "infonuagique": ["cloud", "finops", "resources", "it", "etl"],
+    "infonuagiques": ["cloud", "finops", "resources", "it", "etl"],
+    "ressource": ["resources", "cloud", "finops", "it"],
+    "ressources": ["resources", "cloud", "finops", "it"],
+    "calendrier": ["etl", "pipeline", "pipelines", "sync", "it"],
+    "calendriers": ["etl", "pipeline", "pipelines", "sync", "it"],
+    "acces": ["access", "steward", "workspace"],
+    "autorisation": ["access", "steward", "workspace"],
+    "permission": ["access", "steward", "workspace"],
+    "responsable": ["steward", "access"],
+    "definition": ["metric", "table", "definition", "kpi"],
+    "definitions": ["metric", "table", "definition", "kpi"],
+    "indicateur": ["kpi", "metric", "scorecard", "table"],
+    "indicateurs": ["kpi", "metric", "scorecard", "table"],
+    "metrique": ["metric", "kpi", "table", "definition"],
+    "metriques": ["metric", "kpi", "table", "definition"],
+    "colonne": ["table", "definition"],
+    "colonnes": ["table", "definition"],
+    "origine": ["lineage", "etl", "table"],
+    "provenance": ["lineage", "etl", "table"],
 }
 
 
+def _fold_accents(text: str) -> str:
+    """Lowercase text and strip Unicode combining marks so French queries match ASCII tokens."""
+    norm = unicodedata.normalize("NFKD", text.lower())
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
 def _tokenize(text: str) -> set[str]:
-    """Tokenize free-text question into lowercase terms and expand domain synonyms."""
-    tokens = set(re.findall(r"[a-z0-9_]+", text.lower()))
+    """Tokenize free-text question into lowercase ASCII-folded terms and expand synonyms."""
+    tokens = set(re.findall(r"[a-z0-9_]+", _fold_accents(text)))
     expanded = set(tokens)
     for tok in tokens:
         for syn in _SYNONYMS.get(tok, []):
@@ -53,14 +107,297 @@ def _tokenize(text: str) -> set[str]:
     return expanded
 
 
-def _score_text(haystack: str, tokens: set[str], domain_match: bool) -> int:
+def _score_text(haystack: str, tokens: set[str], domain_match: bool = False) -> int:
     """Compute a keyword-overlap relevance score for an asset haystack."""
-    lower = haystack.lower()
-    score = 3 if domain_match else 0
+    del domain_match  # strict domain filtering is applied to candidates prior to scoring
+    lower = _fold_accents(haystack)
+    score = 0
     for tok in tokens:
         if len(tok) >= 2 and tok in lower:
             score += 4
     return score
+
+
+def _compose_table_definition_guidance(
+    is_fr: bool,
+    top_tables: list[dict[str, Any]],
+    granted_dash: list[dict[str, Any]],
+) -> tuple[str, str]:
+    if top_tables:
+        tbl_name = top_tables[0]["full_name"]
+        return (
+            f"Commencez par la table Unity Catalog `{tbl_name}` dans le Dictionnaire de données."
+            if is_fr else f"Start with Unity Catalog table `{tbl_name}` in Data Dictionary.",
+            "Consulter les colonnes" if is_fr else "Inspect columns in Data Dictionary",
+        )
+    if granted_dash:
+        dash_name = granted_dash[0]["name"]
+        return (
+            f"Ouvrez le rapport Power BI « {dash_name} » pour remonter jusqu'aux tables liées."
+            if is_fr else f'Open Power BI report "{dash_name}" and trace its linked tables.',
+            "Ouvrir le rapport Power BI" if is_fr else "Open Power BI report",
+        )
+    return (
+        "Aucune table Unity Catalog autorisée ne correspond à vos groupes Entra actuels."
+        if is_fr else "No matching granted Unity Catalog tables were found for your current Entra groups.",
+        "Élargir la recherche" if is_fr else "Browse catalog or request access",
+    )
+
+
+def _compose_lineage_guidance(
+    is_fr: bool,
+    top_dashboards: list[dict[str, Any]],
+    top_tables: list[dict[str, Any]],
+    granted_dash: list[dict[str, Any]],
+) -> tuple[str, str]:
+    linked_dash = next((d for d in top_dashboards if d.get("linked_tables")), None)
+    if linked_dash:
+        srcs = ", ".join(f"`{t}`" for t in linked_dash.get("linked_tables", [])[:3])
+        return (
+            f"Le rapport « {linked_dash['name']} » s'alimente auprès de {srcs}. Vérifiez les définitions ci-dessous."
+            if is_fr else f'"{linked_dash["name"]}" reads from {srcs}. Inspect the connected source definitions below.',
+            "Tracer les jeux de données sources" if is_fr else "Trace source datasets",
+        )
+    if top_tables or granted_dash:
+        return _compose_table_definition_guidance(is_fr, top_tables, granted_dash)
+    return (
+        "Aucune lignée de rapport ou de table correspondante n'a été trouvée pour vos accès actuels."
+        if is_fr else "No matching report lineage or Unity Catalog tables were found for your current Entra groups.",
+        "Élargir la recherche" if is_fr else "Browse catalog or request access",
+    )
+
+
+def _compose_access_guidance(
+    is_fr: bool,
+    locked_dash: list[dict[str, Any]],
+    granted_dash: list[dict[str, Any]],
+) -> tuple[str, str]:
+    if locked_dash:
+        steward = locked_dash[0]["steward_email"]
+        return (
+            f"« {locked_dash[0]['name']} » existe au catalogue avec accès restreint. Soumettez une demande à {steward}."
+            if is_fr else f'"{locked_dash[0]["name"]}" exists in the catalog under restricted access. Submit an access request to {steward}.',
+            "Demander l'accès à l'espace" if is_fr else "Request workspace access",
+        )
+    if granted_dash:
+        groups = ", ".join(granted_dash[0]["granted_via"])
+        return (
+            f"Vous avez déjà accès à « {granted_dash[0]['name']} » via {groups}."
+            if is_fr else f'You already have access to "{granted_dash[0]["name"]}" via {groups}.',
+            "Ouvrir le rapport Power BI" if is_fr else "Open Power BI report",
+        )
+    return (
+        "Contactez le responsable des données du domaine pour confirmer quel groupe Entra accorde l'accès."
+        if is_fr else "Contact the domain data steward to confirm which Entra security group grants the dataset you need.",
+        "Contacter un responsable" if is_fr else "Contact data steward",
+    )
+
+
+def _compose_kpi_guidance(
+    is_fr: bool,
+    granted_dash: list[dict[str, Any]],
+    locked_dash: list[dict[str, Any]],
+    top_tables: list[dict[str, Any]],
+) -> tuple[str, str]:
+    if granted_dash:
+        top = granted_dash[0]
+        return (
+            f"Ouvrez « {top['name']} » dans l'espace {top['workspace_name']} (actualisation : {top['refresh_cadence'].lower()})."
+            if is_fr else f'Open "{top["name"]}" in the {top["workspace_name"]} workspace. It refreshes {top["refresh_cadence"].lower()}.',
+            "Ouvrir dans Power BI" if is_fr else "Open Power BI dashboard",
+        )
+    if locked_dash:
+        top_locked = locked_dash[0]
+        return (
+            f"La meilleure correspondance est « {top_locked['name']} », dont l'accès est restreint. Vous pouvez soumettre une demande ci-dessous."
+            if is_fr else f'The closest match is "{top_locked["name"]}", which requires Entra group access. You can preview it and submit an access request below.',
+            "Demander l'accès" if is_fr else "Request access",
+        )
+    if top_tables:
+        tbl_name = top_tables[0]["full_name"]
+        return (
+            f"Aucun tableau de bord ne correspond directement, mais le jeu `{tbl_name}` couvre ce sujet."
+            if is_fr else f"No dashboard matched directly, but Unity Catalog table `{tbl_name}` covers this topic.",
+            "Consulter dans le Dictionnaire" if is_fr else "Inspect table in Data Dictionary",
+        )
+    return (
+        "Aucun tableau de bord ni jeu de données autorisé ne correspond à cette formulation. Essayez d'élargir vos termes ou de changer de domaine."
+        if is_fr else "No granted dashboards or Unity Catalog tables matched that phrasing. Try broadening your terms or toggling discoverable workspaces.",
+        "Affiner la recherche" if is_fr else "Refine query",
+    )
+
+
+def _compose_guidance(
+    *,
+    intent: str,
+    locale: str,
+    granted_dash: list[dict[str, Any]],
+    locked_dash: list[dict[str, Any]],
+    top_dashboards: list[dict[str, Any]],
+    top_tables: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Build localized editorial guidance summary and recommended primary CTA."""
+    is_fr = str(locale or "en").strip().lower() == "fr"
+    if intent == "table_definition":
+        return _compose_table_definition_guidance(is_fr, top_tables, granted_dash)
+    if intent == "lineage_trace":
+        return _compose_lineage_guidance(is_fr, top_dashboards, top_tables, granted_dash)
+    if intent == "access_help":
+        return _compose_access_guidance(is_fr, locked_dash, granted_dash)
+    return _compose_kpi_guidance(is_fr, granted_dash, locked_dash, top_tables)
+
+
+def _score_tables(
+    tables: list[dict[str, Any]],
+    tokens: set[str],
+    *,
+    intent: str,
+) -> list[tuple[int, dict[str, Any]]]:
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for t in tables:
+        haystack = " ".join(
+            [
+                t["full_name"],
+                t.get("table_description") or "",
+                t.get("domain") or "",
+                t.get("schema_name") or "",
+            ]
+        )
+        sc = _score_text(haystack, tokens)
+        if sc > 0 and intent == "table_definition":
+            folded_name = _fold_accents(t["full_name"])
+            if any(len(tok) >= 2 and tok in folded_name for tok in tokens):
+                sc += 2
+        if sc > 0:
+            scored.append((sc, t))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored
+
+
+def _score_dashboards(
+    dashboards: list[dict[str, Any]],
+    tokens: set[str],
+    matched_table_names: set[str],
+    *,
+    intent: str,
+) -> list[dict[str, Any]]:
+    scored: list[tuple[tuple[int, int], dict[str, Any]]] = []
+    for d in dashboards:
+        linked = d.get("linked_tables", [])
+        haystack = " ".join(
+            [
+                d["name"],
+                d["description"],
+                d["domain"],
+                " ".join(d.get("tags", [])),
+                " ".join(linked),
+            ]
+        )
+        sc = _score_text(haystack, tokens)
+        if sc <= 0:
+            continue
+        if intent == "access_help":
+            scored.append(((1 if not d["has_access"] else 0, sc), d))
+            continue
+        if intent == "lineage_trace":
+            if linked:
+                sc += 3
+            if matched_table_names and any(lt in matched_table_names for lt in linked):
+                sc += 4
+        elif intent == "table_definition":
+            if matched_table_names and any(lt in matched_table_names for lt in linked):
+                sc += 3
+        elif d["has_access"]:
+            sc += 2
+        scored.append(((0, sc), d))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    dash_limit = 3 if intent == "table_definition" else 4
+    return [item[1] for item in scored[:dash_limit]]
+
+
+def _select_top_tables(
+    scored_tables: list[tuple[int, dict[str, Any]]],
+    top_dashboards: list[dict[str, Any]],
+    all_tables: list[dict[str, Any]],
+    *,
+    intent: str,
+) -> list[dict[str, Any]]:
+    if intent == "table_definition":
+        return [item[1] for item in scored_tables[:5]]
+    if intent != "lineage_trace":
+        return [item[1] for item in scored_tables[:3]]
+
+    top_tables = [item[1] for item in scored_tables[:4]]
+    seen_names = {t["full_name"] for t in top_tables}
+    table_by_name = {t["full_name"]: t for t in all_tables}
+    for d in top_dashboards:
+        for lt in d.get("linked_tables", []):
+            if lt not in seen_names and lt in table_by_name:
+                top_tables.append(table_by_name[lt])
+                seen_names.add(lt)
+    return top_tables[:6]
+
+
+def _collect_stewards(
+    top_dashboards: list[dict[str, Any]],
+    top_tables: list[dict[str, Any]],
+    domain_dashboards: list[dict[str, Any]],
+    *,
+    intent: str,
+    clean_domain: Optional[str],
+) -> list[dict[str, Any]]:
+    steward_map: dict[tuple[str, str], list[str]] = {}
+    for d in top_dashboards:
+        steward_map.setdefault((d["steward_email"], d["domain"]), []).append(d["name"])
+    for t in top_tables:
+        if t.get("steward_email"):
+            steward_map.setdefault((t["steward_email"], t.get("domain") or "Data Governance"), []).append(t["full_name"])
+    if intent == "access_help" and not steward_map and clean_domain:
+        for d in domain_dashboards:
+            steward_map.setdefault((d["steward_email"], d["domain"]), []).append(d["name"])
+    return [
+        {"steward_email": email, "domain": dom, "asset_names": assets[:3]}
+        for (email, dom), assets in list(steward_map.items())[:3]
+    ]
+
+
+async def _maybe_enrich_with_llm(
+    *,
+    default_lead: str,
+    intent: str,
+    domain: Optional[str],
+    locale: str,
+    question: str,
+    top_dashboards: list[dict[str, Any]],
+    top_tables: list[dict[str, Any]],
+) -> tuple[str, bool]:
+    llm_url, llm_key = get_assistant_llm_endpoint()
+    if not llm_url:
+        return default_lead, False
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            headers = {"Authorization": f"Bearer {llm_key}"} if llm_key else {}
+            resp = await client.post(
+                llm_url,
+                headers=headers,
+                json={
+                    "intent": intent,
+                    "domain": domain,
+                    "locale": locale,
+                    "question": question,
+                    "candidate_dashboards": [d["name"] for d in top_dashboards],
+                    "candidate_tables": [t["full_name"] for t in top_tables],
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                summary = data.get("summary") if isinstance(data, dict) else None
+                if isinstance(summary, str) and summary.strip():
+                    return summary.strip()[:2000], True
+    except Exception as exc:
+        logger.debug("Optional assistant LLM endpoint skipped: %s", exc)
+    return default_lead, False
 
 
 async def answer_where_to_find(
@@ -70,6 +407,7 @@ async def answer_where_to_find(
     domain: Optional[str] = None,
     bearer_token: Optional[str] = None,
     is_simulating: bool = False,
+    locale: str = "en",
 ) -> dict[str, Any]:
     """Recommend authorized dashboards, Unity Catalog tables, and stewards for a user question.
 
@@ -79,140 +417,54 @@ async def answer_where_to_find(
     falling back seamlessly to the rule-based summary on timeout or HTTP error.
     """
     tokens = _tokenize(question)
-    dashboards = list_authorized_dashboards(
-        effective_groups,
-        include_discoverable=True,
-    )
-    tables = await list_authorized_tables(
-        effective_groups,
-        bearer_token=bearer_token,
-        is_simulating=is_simulating,
-    )
+    clean_domain = domain.strip() if isinstance(domain, str) and domain.strip() else None
 
-    scored_dashboards = []
-    for d in dashboards:
-        haystack = " ".join(
-            [
-                d["name"],
-                d["description"],
-                d["domain"],
-                " ".join(d.get("tags", [])),
-                " ".join(d.get("linked_tables", [])),
-            ]
+    all_dashboards = list_authorized_dashboards(effective_groups, include_discoverable=True)
+    all_tables = (
+        await list_authorized_tables(
+            effective_groups,
+            bearer_token=bearer_token,
+            is_simulating=is_simulating,
         )
-        dom_match = bool(domain and d["domain"].lower() == domain.lower())
-        sc = _score_text(haystack, tokens, dom_match)
-        # Prefer already-granted dashboards over discoverable-only ones when scores tie.
-        if d["has_access"]:
-            sc += 2
-        if sc > 0:
-            scored_dashboards.append((sc, d))
+        or []
+    )
 
-    scored_dashboards.sort(key=lambda x: x[0], reverse=True)
-    top_dashboards = [item[1] for item in scored_dashboards[:4]]
-
-    scored_tables = []
-    for t in tables or []:
-        haystack = " ".join(
-            [
-                t["full_name"],
-                t.get("table_description") or "",
-                t.get("domain") or "",
-                t.get("schema_name") or "",
-            ]
-        )
-        dom_match = bool(domain and (t.get("domain") or "").lower() == domain.lower())
-        sc = _score_text(haystack, tokens, dom_match)
-        if sc > 0:
-            scored_tables.append((sc, t))
-
-    scored_tables.sort(key=lambda x: x[0], reverse=True)
-    top_tables = [item[1] for item in scored_tables[:4]]
-
-    # Build steward map from matched items
-    steward_map: dict[tuple[str, str], list[str]] = {}
-    for d in top_dashboards:
-        key = (d["steward_email"], d["domain"])
-        steward_map.setdefault(key, []).append(d["name"])
-    for t in top_tables:
-        if t.get("steward_email"):
-            key = (t["steward_email"], t.get("domain") or "Data Governance")
-            steward_map.setdefault(key, []).append(t["full_name"])
-
-    stewards = [
-        {"steward_email": email, "domain": dom, "asset_names": assets[:3]}
-        for (email, dom), assets in list(steward_map.items())[:3]
-    ]
-
-    # Compose editorial guidance
-    granted_dash = [d for d in top_dashboards if d["has_access"]]
-    locked_dash = [d for d in top_dashboards if not d["has_access"]]
-
-    if intent == "table_definition" or intent == "lineage_trace":
-        if top_tables:
-            lead = f"Start with Unity Catalog table `{top_tables[0]['full_name']}` in Data Dictionary."
-            action = "Inspect columns in Data Dictionary"
-        elif granted_dash:
-            lead = f"Open Power BI report \"{granted_dash[0]['name']}\" and trace its linked tables."
-            action = "Open Power BI report"
-        else:
-            lead = "No matching granted Unity Catalog tables were found for your current Entra groups."
-            action = "Browse catalog or request access"
-    elif intent == "access_help":
-        if locked_dash:
-            lead = f"\"{locked_dash[0]['name']}\" exists in the catalog under restricted access. Submit an access request to {locked_dash[0]['steward_email']}."
-            action = "Request workspace access"
-        elif granted_dash:
-            lead = f"You already have access to \"{granted_dash[0]['name']}\" via {', '.join(granted_dash[0]['granted_via'])}."
-            action = "Open Power BI report"
-        else:
-            lead = "Contact the domain data steward to confirm which Entra security group grants the dataset you need."
-            action = "Contact data steward"
+    if clean_domain:
+        dom_low = clean_domain.lower()
+        dashboards = [d for d in all_dashboards if d["domain"].lower() == dom_low]
+        tables = [t for t in all_tables if (t.get("domain") or "").lower() == dom_low]
     else:
-        if granted_dash:
-            lead = f"Open \"{granted_dash[0]['name']}\" in the {granted_dash[0]['workspace_name']} workspace. It refreshes {granted_dash[0]['refresh_cadence'].lower()}."
-            action = "Open Power BI dashboard"
-        elif locked_dash:
-            lead = f"The closest match is \"{locked_dash[0]['name']}\", which requires Entra group access. You can preview it and submit an access request below."
-            action = "Request access"
-        elif top_tables:
-            lead = f"No dashboard matched directly, but Unity Catalog table `{top_tables[0]['full_name']}` covers this topic."
-            action = "Inspect table in Data Dictionary"
-        else:
-            lead = "No granted dashboards or Unity Catalog tables matched that phrasing. Try broadening your terms or toggling discoverable workspaces."
-            action = "Refine query"
+        dashboards = all_dashboards
+        tables = all_tables
 
-    used_llm = False
-    llm_url, llm_key = get_assistant_llm_endpoint()
-    # Optional LLM enrichment: pass only authorized candidate asset names, never raw table data.
-    if llm_url:
-        try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                headers = {"Authorization": f"Bearer {llm_key}"} if llm_key else {}
-                resp = await client.post(
-                    llm_url,
-                    headers=headers,
-                    json={
-                        "intent": intent,
-                        "domain": domain,
-                        "question": question,
-                        "candidate_dashboards": [d["name"] for d in top_dashboards],
-                        "candidate_tables": [t["full_name"] for t in top_tables],
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, dict):
-                        summary = data.get("summary")
-                        if isinstance(summary, str) and summary.strip():
-                            lead = summary.strip()[:2000]
-                            used_llm = True
-        except Exception as exc:
-            logger.debug("Optional assistant LLM endpoint skipped: %s", exc)
+    scored_tables = _score_tables(tables, tokens, intent=intent)
+    matched_table_names = {item[1]["full_name"] for item in scored_tables}
+    top_dashboards = _score_dashboards(dashboards, tokens, matched_table_names, intent=intent)
+    top_tables = _select_top_tables(scored_tables, top_dashboards, all_tables, intent=intent)
+    stewards = _collect_stewards(top_dashboards, top_tables, dashboards, intent=intent, clean_domain=clean_domain)
+
+    base_lead, action = _compose_guidance(
+        intent=intent,
+        locale=locale,
+        granted_dash=[d for d in top_dashboards if d["has_access"]],
+        locked_dash=[d for d in top_dashboards if not d["has_access"]],
+        top_dashboards=top_dashboards,
+        top_tables=top_tables,
+    )
+    lead, used_llm = await _maybe_enrich_with_llm(
+        default_lead=base_lead,
+        intent=intent,
+        domain=clean_domain,
+        locale=locale,
+        question=question,
+        top_dashboards=top_dashboards,
+        top_tables=top_tables,
+    )
 
     return {
         "intent": intent,
         "question": question,
+        "domain": clean_domain,
         "summary": lead,
         "recommended_action": action,
         "dashboards": top_dashboards,

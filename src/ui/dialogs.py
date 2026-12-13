@@ -12,6 +12,13 @@ from src.auth import AuthenticatedUser
 from src.db import create_access_request
 from src.platform_auth import dictionary_access_token
 from src.services.dd_client import get_table_detail
+from src.services.table_api_client import (
+    build_consumer_snippets,
+    fetch_authorized_published_apis,
+    get_table_api_base_url,
+    request_api_publication,
+    table_api_access_token,
+)
 from src.ui.i18n import format_domain, format_table_title, t
 from src.ui.state import (
     log_ui_event,
@@ -29,6 +36,57 @@ def _clear_table_dialog() -> None:
 
 def _clear_access_dialog() -> None:
     st.session_state["portal_access_target"] = None
+
+
+def _render_table_api_drawer(
+    detail: dict[str, Any],
+    *,
+    locale: str,
+    bearer_token: str | None = None,
+) -> None:
+    full_name = str(detail.get("full_name") or "")
+    if not full_name:
+        return
+    base_url = get_table_api_base_url()
+    published = fetch_authorized_published_apis(bearer_token=bearer_token, base_url=base_url)
+    summary = published.get(full_name)
+    if summary is not None:
+        snippets = build_consumer_snippets(summary, api_base_url=base_url)
+        dep = str(summary.get("deprecation_status") or "active") == "deprecated"
+        badge_key = "api_ux.deprecated_badge" if dep else "api_ux.available_badge"
+        with st.expander(f"{t(badge_key, locale=locale)} · {snippets['capabilities']}", expanded=False):
+            st.caption(t("api_ux.freshness_caption", locale=locale, freshness=str(summary.get("freshness_at") or "—")))
+            st.caption(f"{t('api_ux.schema_label', locale=locale)}: `{snippets['schema_url']}`")
+            st.code(snippets["curl"], language="bash")
+            st.code(snippets["python"], language="python")
+        return
+    if not base_url or full_name.count(".") != 2:
+        return
+    cat, sch, tbl = full_name.split(".", 2)
+    with st.expander(t("api_ux.request_btn", locale=locale), expanded=False):
+        just = st.text_input(
+            t("api_ux.request_justification", locale=locale),
+            placeholder=t("api_ux.request_placeholder", locale=locale),
+            key=f"portal_api_just_{full_name}",
+        )
+        if st.button(t("api_ux.request_submit", locale=locale), key=f"portal_api_sub_{full_name}", type="primary"):
+            if len(just.strip()) < 5:
+                st.warning(t("api_ux.request_too_short", locale=locale))
+            else:
+                cols = [str(c.get("column_name")) for c in (detail.get("columns") or []) if c.get("column_name")]
+                ok, info = request_api_publication(
+                    cat,
+                    sch,
+                    tbl,
+                    just,
+                    requested_columns=cols or None,
+                    bearer_token=bearer_token,
+                    base_url=base_url,
+                )
+                if ok:
+                    st.success(t("api_ux.request_success", locale=locale, dataset_id=info))
+                else:
+                    st.error(t("api_ux.request_error", locale=locale, detail=info))
 
 
 def render_table_detail_dialog(
@@ -106,6 +164,8 @@ def render_table_detail_dialog(
                     rows,
                     caption=t("dialog.table_caption", locale=locale, name=format_table_title(detail["full_name"])),
                 )
+
+            _render_table_api_drawer(detail, locale=locale, bearer_token=table_api_access_token(user))
 
             with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
                 dd_link = tracked_asset_url(

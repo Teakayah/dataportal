@@ -13,7 +13,7 @@ from platform_core.admin import (
     sanitize_audit_details,
     validate_target_environment,
 )
-from platform_core.outbox import SnapshotOutOfDate
+from platform_core.outbox import run_with_snapshot_reload
 
 from src.config import get_environment
 from src.db import get_runtime
@@ -72,25 +72,27 @@ def list_admin_audit(
 ) -> list[dict[str, Any]]:
     """Query merged admin audit events (RO DuckDB + Redis overlay), newest first."""
     rt = get_runtime()
-    # AdminAuditStore matches exact actor_email; preserve substring match when actor filter is partial
-    events = None
-    for attempt in range(2):
-        try:
-            events = rt.audit_store.list_events(
-                correlation_id=correlation_id.strip() if correlation_id else None,
-                action=action.strip() if action else None,
-                limit=200 if actor else limit,
-            )
-            break
-        except SnapshotOutOfDate:
-            if attempt == 0 and rt.snapshot_path.exists():
-                rt.ro_db.swap_snapshot(rt.snapshot_path)
-                continue
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Snapshot reload required; please retry.",
-            ) from None
-    assert events is not None
+
+    def _query():
+        return rt.audit_store.list_events(
+            correlation_id=correlation_id.strip() if correlation_id else None,
+            action=action.strip() if action else None,
+            limit=200 if actor else limit,
+        )
+
+    def _reload() -> bool:
+        if rt.snapshot_path.exists():
+            rt.ro_db.swap_snapshot(rt.snapshot_path)
+            return True
+        return False
+
+    def _exhausted():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Snapshot reload required; please retry.",
+        )
+
+    events = run_with_snapshot_reload(_query, _reload, on_exhausted=_exhausted)
     if actor:
         needle = actor.strip().lower()
         events = [e for e in events if needle in e.actor_email.lower()]
@@ -127,36 +129,15 @@ async def execute_idempotent_async(
     payload: Any,
 ) -> dict[str, Any]:
     """Async counterpart to ``IdempotencyGuard.execute`` with atomic NX reservation + CAS."""
-    import json
-    from fastapi import HTTPException
-
     clean_key = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
-    if not clean_key:
-        code, body = await coro_fn()
-        return {"status_code": code, "body": body}
-
-    rt = get_runtime()
-    guard = rt.idempotency
-    key = guard._redis_key(actor_oid, action, clean_key)
-    payload_hash = guard.compute_payload_hash(payload)
-    reservation = json.dumps({"payload_hash": payload_hash, "pending": uuid.uuid4().hex})
-    if not guard.redis.set(key, reservation, nx=True, ex=guard.ttl_seconds):
-        cached = guard.check(actor=actor_oid, action=action, idempotency_key=clean_key, payload=payload)
-        if cached is None:
-            raise HTTPException(status_code=409, detail="Idempotency reservation changed. Retry the request.")
-        return cached
-
-    try:
-        code, body = await coro_fn()
-    except Exception:
-        if guard.redis.get(key) == reservation:
-            guard.redis.delete(key)
-        raise
-    response = {"status_code": code, "body": body}
-    completed = json.dumps({"payload_hash": payload_hash, **response}, default=str)
-    if not guard.redis.compare_and_set(key, reservation, completed, ttl_seconds=guard.ttl_seconds):
-        raise HTTPException(status_code=409, detail="Idempotency reservation expired before the response was saved.")
-    return response
+    result = await get_runtime().idempotency.execute_async(
+        coro_fn,
+        actor=actor_oid,
+        action=action,
+        idempotency_key=clean_key,
+        payload=payload,
+    )
+    return {"status_code": int(result["status_code"]), "body": result["body"]}
 
 
 __all__ = [

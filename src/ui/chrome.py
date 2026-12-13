@@ -8,6 +8,7 @@ import streamlit as st
 from platform_ui.chrome import (
     MS_LOGO_SVG,
     append_theme_query_param,
+    format_brand_title,
     render_footer,
     render_header,
     render_signin_hero,
@@ -83,9 +84,7 @@ def render_portal_header(
         st.session_state["portal_tab"] = "overview"
         sync_tab_to_query_params("overview")
 
-    company_name = brand_profile.get("company_name")
-    base_title = t("app.title", locale=locale)
-    app_title = str(company_name) if company_name and company_name != "Data Platform" else base_title
+    app_title = format_brand_title(t("app.title", locale=locale), brand_profile)
 
     raw_dd_url = (
         (dictionary_handoff_url(is_simulating=user.is_simulating) or get_dd_app_url())
@@ -106,15 +105,19 @@ def render_portal_header(
     companion_link = (t("nav.dictionary", locale=locale), tracked_dd) if tracked_dd else None
 
     if user is None:
-        page_title = f"{app_title} — Power BI & {t('app.companion', locale=locale)}"
+        page_title = app_title
     else:
-        nav_label = t(f"nav.{active_tab}", locale=locale) if active_tab in ("overview", "workspaces", "search", "assistant", "admin") else app_title
-        page_title = f"{nav_label} — {app_title}"
+        nav_label = (
+            t(f"nav.{active_tab}", locale=locale)
+            if active_tab in ("overview", "workspaces", "search", "assistant", "admin")
+            else ""
+        )
+        page_title = f"{nav_label} — {app_title}" if nav_label else app_title
 
     res = render_header(
         app_title=app_title,
         brand_profile=brand_profile,
-        brand_badge=t("app.badge", locale=locale) if user is None else "",
+        brand_badge="",
         nav_tabs=nav_tabs,
         nav_icons=_NAV_ICONS,
         show_nav_indices=True,
@@ -156,11 +159,7 @@ def render_portal_signin(
     locale: str,
 ) -> None:
     """Render Entra ID sign-in, editorial hero, badges, 3-pillar guide, and gated dev personas."""
-    brand_title = (
-        str(brand_profile.get("company_name"))
-        if brand_profile and brand_profile.get("company_name") not in (None, "", "Data Platform")
-        else t("app.title", locale=locale)
-    )
+    brand_title = format_brand_title(t("app.title", locale=locale), brand_profile)
 
     intro, action = st.columns([6, 4], gap="large")
     with intro:
@@ -206,6 +205,12 @@ def _render_portal_auth_controls(*, locale: str) -> None:
     if get_handoff_secret():
         open_dict = escape(st.query_params.get("open_dictionary", ""), quote=True)
         table_qp = escape(st.query_params.get("table", "")[:255], quote=True)
+        raw_theme = ""
+        if st.session_state.get("_platform_theme_explicit"):
+            raw_theme = str(st.session_state.get("_platform_theme_mode") or "").strip().lower()
+        if not raw_theme:
+            raw_theme = str(st.query_params.get("theme", "") or "").strip().lower()
+        theme_val = escape(raw_theme if raw_theme in ("system", "light", "dark") else "", quote=True)
         arrow_svg = inline_icon_svg("arrow", size=14)
         persona_buttons = "".join(
             f'<button type="submit" name="persona" value="{escape(persona.id, quote=True)}">'
@@ -220,6 +225,7 @@ def _render_portal_auth_controls(*, locale: str) -> None:
             '<form class="portal-demo-signin" method="post" action="/api/v1/auth/demo-browser-login">'
             f'<input type="hidden" name="open_dictionary" value="{open_dict}">'
             f'<input type="hidden" name="table" value="{table_qp}">'
+            f'<input type="hidden" name="theme" value="{theme_val}">'
             f'<button type="submit" name="persona" value="admin" class="portal-demo-sso">'
             f"{MS_LOGO_SVG}<span>{escape(t('auth.sign_in_entra', locale=locale))}</span></button>"
             f'<div class="platform-eyebrow" style="margin:.25rem 0;">{escape(t("auth.dev_personas", locale=locale))}</div>'
@@ -259,6 +265,89 @@ def _render_portal_auth_controls(*, locale: str) -> None:
     )
 
 
+def _build_simulator_presets(
+    all_groups: list[str],
+    current_sim: Optional[list[str]],
+    *,
+    locale: str,
+) -> tuple[list[str], dict[str, Optional[list[str]]], dict[str, str], str]:
+    """Build preset IDs, group lists, localized labels, and matched active preset ID."""
+    preset_ids: list[str] = ["none", "all_employees", "finance_group", "research_group", "hr_group", "it_group"]
+    preset_groups: dict[str, Optional[list[str]]] = {
+        "none": None,
+        "all_employees": ["SELECT_ALL_USERS", "all_employees"],
+        "finance_group": ["finance_group", "all_employees", "SELECT_ALL_USERS"],
+        "research_group": ["research_group", "all_employees", "SELECT_ALL_USERS"],
+        "hr_group": ["hr_group", "all_employees", "SELECT_ALL_USERS"],
+        "it_group": ["it_group", "all_employees", "SELECT_ALL_USERS"],
+    }
+    preset_labels: dict[str, str] = {
+        "none": "—",
+        "all_employees": t("simulator.all_employees", locale=locale),
+        "finance_group": t("groups.finance_group", locale=locale),
+        "research_group": t("groups.research_group", locale=locale),
+        "hr_group": t("groups.hr_group", locale=locale),
+        "it_group": t("groups.it_group", locale=locale),
+    }
+    known_core = {"finance_group", "research_group", "hr_group", "it_group", "all_employees", "SELECT_ALL_USERS"}
+    for grp in all_groups:
+        if grp not in known_core:
+            preset_ids.append(grp)
+            preset_groups[grp] = [grp, "SELECT_ALL_USERS"]
+            preset_labels[grp] = format_group_name(grp, locale=locale)
+
+    matched_id = "none"
+    if current_sim is not None:
+        matched_id = next((pid for pid, grps in preset_groups.items() if grps == current_sim), "__custom__")
+        if matched_id == "__custom__":
+            preset_ids.append("__custom__")
+            preset_groups["__custom__"] = current_sim
+            preset_labels["__custom__"] = ", ".join(format_group_name(g, locale=locale) for g in current_sim)
+    return preset_ids, preset_groups, preset_labels, matched_id
+
+
+def _apply_simulator_groups(
+    groups: Optional[list[str]],
+    preset_groups: dict[str, Optional[list[str]]],
+) -> None:
+    """Persist simulated group selection and keep the selectbox key in sync."""
+    st.session_state["portal_simulated_groups"] = groups
+    if groups is None:
+        st.session_state["portal_sim_select"] = "none"
+        return
+    st.session_state["portal_sim_select"] = next(
+        (pid for pid, grps in preset_groups.items() if grps == groups),
+        "__custom__",
+    )
+
+
+def _render_simulator_group_pills(
+    all_groups: list[str],
+    current_sim: Optional[list[str]],
+    preset_groups: dict[str, Optional[list[str]]],
+    *,
+    locale: str,
+) -> None:
+    """Render individual Entra group toggle pills for multi-group simulation."""
+    toggleable = [g for g in all_groups if g != "SELECT_ALL_USERS"]
+    if not toggleable:
+        return
+    active_set = set(current_sim or [])
+    with st.container(key="portal_sim_group_pills", horizontal=True, gap="small"):
+        for grp in toggleable:
+            selected = grp in active_set
+            updated = active_set - {grp} if selected else active_set | {grp}
+            next_groups = sorted(updated) if updated else None
+            st.button(
+                format_group_name(grp, locale=locale),
+                key=f"sim_grp_pill_{grp}",
+                type="primary" if selected else "secondary",
+                icon=material_icon("check") if selected else material_icon("user"),
+                on_click=_apply_simulator_groups,
+                args=(next_groups, preset_groups),
+            )
+
+
 def render_simulator_bar(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Admin Role Simulator bar strictly gated on ``user.is_admin``."""
     if not user.is_admin:
@@ -271,53 +360,9 @@ def render_simulator_bar(user: AuthenticatedUser, *, locale: str) -> None:
         t("simulator.eyebrow", locale=locale).removeprefix("§ "),
         expanded=current_sim is not None,
     ):
-        preset_ids: list[str] = ["none", "all_employees", "finance_group", "research_group", "hr_group", "it_group"]
-        preset_groups: dict[str, Optional[list[str]]] = {
-            "none": None,
-            "all_employees": ["SELECT_ALL_USERS", "all_employees"],
-            "finance_group": ["finance_group", "all_employees", "SELECT_ALL_USERS"],
-            "research_group": ["research_group", "all_employees", "SELECT_ALL_USERS"],
-            "hr_group": ["hr_group", "all_employees", "SELECT_ALL_USERS"],
-            "it_group": ["it_group", "all_employees", "SELECT_ALL_USERS"],
-        }
-        preset_labels: dict[str, str] = {
-            "none": "—",
-            "all_employees": t("simulator.all_employees", locale=locale),
-            "finance_group": t("groups.finance_group", locale=locale),
-            "research_group": t("groups.research_group", locale=locale),
-            "hr_group": t("groups.hr_group", locale=locale),
-            "it_group": t("groups.it_group", locale=locale),
-        }
-        for grp in all_groups:
-            if grp not in ("finance_group", "research_group", "hr_group", "it_group", "all_employees", "SELECT_ALL_USERS"):
-                preset_ids.append(grp)
-                preset_groups[grp] = [grp, "SELECT_ALL_USERS"]
-                preset_labels[grp] = format_group_name(grp, locale=locale)
-
-        matched_id = "none"
-        if current_sim is not None:
-            for pid, grps in preset_groups.items():
-                if grps == current_sim:
-                    matched_id = pid
-                    break
-            else:
-                custom_id = "__custom__"
-                preset_ids.append(custom_id)
-                preset_groups[custom_id] = current_sim
-                preset_labels[custom_id] = ", ".join(format_group_name(g, locale=locale) for g in current_sim)
-                matched_id = custom_id
-
-        def _apply_sim_groups(groups: Optional[list[str]]) -> None:
-            st.session_state["portal_simulated_groups"] = groups
-            if groups is None:
-                st.session_state["portal_sim_select"] = "none"
-                return
-            for pid, grps in preset_groups.items():
-                if grps == groups:
-                    st.session_state["portal_sim_select"] = pid
-                    return
-            st.session_state["portal_sim_select"] = "__custom__"
-
+        preset_ids, preset_groups, preset_labels, matched_id = _build_simulator_presets(
+            all_groups, current_sim, locale=locale
+        )
         if current_sim is not None:
             sim_names = ", ".join(format_group_name(g, locale=locale) for g in current_sim)
             render_notice_strip(
@@ -336,8 +381,8 @@ def render_simulator_bar(user: AuthenticatedUser, *, locale: str) -> None:
                     preset_labels[pid],
                     key=f"sim_preset_btn_{pid}",
                     type="primary" if is_active_preset else "secondary",
-                    on_click=_apply_sim_groups,
-                    args=(list(preset_groups[pid] or ()),),
+                    on_click=_apply_simulator_groups,
+                    args=(list(preset_groups[pid] or ()), preset_groups),
                 )
 
         cols = st.columns([4, 2], vertical_alignment="center")
@@ -353,46 +398,35 @@ def render_simulator_bar(user: AuthenticatedUser, *, locale: str) -> None:
             if preset_groups[chosen_id] != current_sim:
                 st.session_state["portal_simulated_groups"] = preset_groups[chosen_id]
                 st.rerun()
-
         with cols[1]:
             if current_sim is not None:
                 st.button(
                     t("simulator.reset_view", locale=locale),
                     key="portal_sim_reset",
                     icon=material_icon("refresh"),
-                    on_click=_apply_sim_groups,
-                    args=(None,),
+                    on_click=_apply_simulator_groups,
+                    args=(None, preset_groups),
                 )
 
-        # Individual Entra group toggle pills for multi-group role simulation parity
-        toggleable = [g for g in all_groups if g != "SELECT_ALL_USERS"]
-        if toggleable:
-            active_set = set(current_sim or [])
-            with st.container(key="portal_sim_group_pills", horizontal=True, gap="small"):
-                for grp in toggleable:
-                    selected = grp in active_set
-                    updated = set(active_set)
-                    if selected:
-                        updated.discard(grp)
-                    else:
-                        updated.add(grp)
-                    next_groups = sorted(updated) if updated else None
-                    st.button(
-                        format_group_name(grp, locale=locale),
-                        key=f"sim_grp_pill_{grp}",
-                        type="primary" if selected else "secondary",
-                        icon=material_icon("check") if selected else material_icon("user"),
-                        on_click=_apply_sim_groups,
-                        args=(next_groups,),
-                    )
+        _render_simulator_group_pills(all_groups, current_sim, preset_groups, locale=locale)
 
 
-def render_portal_footer(user: Optional[AuthenticatedUser], *, locale: str) -> None:
+def render_portal_footer(
+    user: Optional[AuthenticatedUser],
+    *,
+    locale: str,
+    brand_profile: dict[str, Any] | None = None,
+) -> None:
     """Render standardized bilingual footer with companion Business Data Dictionary link."""
+    app_title = format_brand_title(t("app.title", locale=locale), brand_profile)
     if user is not None:
         dept = format_department(user.department, locale=locale)
-        extra = t("app.footer_home", locale=locale, department=dept)
-        raw_url = dictionary_handoff_url(is_simulating=user.is_simulating) or get_dd_app_url()
+        extra = t("app.footer_home", locale=locale, app_title=app_title, department=dept)
+        active_theme = get_theme_mode(preferences=get_theme_preferences_for_user(user))
+        raw_url = append_theme_query_param(
+            dictionary_handoff_url(is_simulating=user.is_simulating) or get_dd_app_url(),
+            active_theme,
+        )
         dd_url = tracked_asset_url(
             "app",
             "datadictionary",
@@ -400,7 +434,7 @@ def render_portal_footer(user: Optional[AuthenticatedUser], *, locale: str) -> N
             is_simulating=user.is_simulating,
         ) or raw_url
     else:
-        extra = t("app.footer_signin", locale=locale)
+        extra = t("app.footer_signin", locale=locale, app_title=app_title)
         dd_url = ""
     render_footer(
         locale=locale,

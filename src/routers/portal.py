@@ -3,9 +3,12 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from platform_core.auth import safe_external_href
+from platform_core.middleware import set_theme_cookie
+from platform_ui.chrome import append_theme_query_param
+from platform_ui.tokens import ALLOWED_THEME_MODES
 
 from src.auth import AuthenticatedUser, get_current_user
 from src.config import get_dd_app_url
@@ -45,7 +48,7 @@ from src.services.dd_client import (
     get_table_detail,
     is_valid_table_segment,
     list_authorized_tables,
-    search_tables,
+    search_table_page,
 )
 
 router = APIRouter(prefix="/api/v1/portal", tags=["portal"])
@@ -152,10 +155,12 @@ async def bootstrap(
 @router.put("/theme")
 async def update_user_theme(
     payload: ThemePreferenceRequest,
+    response: Response,
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     """Persist the caller's preferred theme mode (``system``, ``light``, or ``dark``)."""
     mode = set_user_theme_mode(user.oid, payload.theme_mode)
+    set_theme_cookie(response, mode)
     return {"theme_mode": mode}
 
 
@@ -195,6 +200,8 @@ async def get_dashboards(
 async def unified_search(
     q: str = Query(..., min_length=1, max_length=200),
     include_discoverable: bool = Query(False),
+    dataset_offset: int = Query(0, ge=0),
+    dataset_limit: int = Query(50, ge=1, le=100),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     """Search across authorized workspaces, dashboards, and Unity Catalog tables.
@@ -232,18 +239,20 @@ async def unified_search(
         or any(needle in tag.lower() for tag in d.get("tags", []))
         or any(needle in tbl.lower() for tbl in d.get("linked_tables", []))
     ]
-    matched_tables = await search_tables(
+    dataset_page = await search_table_page(
         q,
         groups,
         bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
         pinned_ids=pinned_tbl,
-        report_unavailable=True,
+        offset=dataset_offset,
+        limit=dataset_limit,
     )
 
-    total = len(matched_ws) + len(matched_db) + len(matched_tables or [])
-    # Suppress telemetry during admin simulation so synthetic previews do not skew analytics.
-    if not user.is_simulating and matched_tables is not None:
+    dataset_count = dataset_page.total_count if dataset_page is not None else 0
+    total = len(matched_ws) + len(matched_db) + dataset_count
+    # Count search submissions once, without counting paging or admin simulation.
+    if dataset_offset == 0 and not user.is_simulating and dataset_page is not None:
         record_event(
             user_oid=user.oid,
             user_email=user.email,
@@ -258,8 +267,10 @@ async def unified_search(
         query=q.strip(),
         workspaces=matched_ws,
         dashboards=matched_db,
-        tables=matched_tables or [],
+        tables=dataset_page.results if dataset_page is not None else [],
         total_count=total,
+        dataset_total_count=dataset_count,
+        dictionary_catalog_available=dataset_page is not None,
     )
 
 
@@ -309,6 +320,7 @@ async def guided_assistant(
         domain=payload.domain,
         bearer_token=await dictionary_access_token(user),
         is_simulating=user.is_simulating,
+        locale=payload.locale,
     )
     if not user.is_simulating:
         record_event(
@@ -436,8 +448,10 @@ async def my_access_requests(user: AuthenticatedUser = Depends(get_current_user)
 
 @router.get("/go", include_in_schema=False)
 async def redirect_tracked_asset(
+    request: Request,
     asset_type: Literal["workspace", "dashboard", "table", "app"] = Query(...),
     asset_id: str = Query(..., min_length=1, max_length=256),
+    theme: Optional[str] = Query(default=None),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     """Server-side verified redirect endpoint that logs opens/handoffs & recent items without open-redirect risk."""
@@ -489,6 +503,15 @@ async def redirect_tracked_asset(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Requested external target is unavailable or unauthorized.",
         )
+
+    if asset_type in ("table", "app"):
+        chosen_theme = (
+            (get_user_theme_mode(user.oid) or "").strip().lower()
+            or (theme or "").strip().lower()
+            or (request.cookies.get("platform_theme_mode") or "").strip().lower()
+        )
+        if chosen_theme in ALLOWED_THEME_MODES:
+            safe_target = append_theme_query_param(safe_target, chosen_theme) or safe_target
 
     if not user.is_simulating:
         record_event(

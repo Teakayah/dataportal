@@ -4,9 +4,9 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from platform_core.middleware import CorrelationIDMiddleware, SecurityHeadersMiddleware
+from platform_core.middleware import register_brand_asset_routes, register_platform_middleware
+from platform_ui.icons import FAVICON_PATH, LOGO_MARK_RAW_SVG
 
 from src.config import get_allowed_origins, get_environment
 from src.db import get_runtime
@@ -33,25 +33,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(CorrelationIDMiddleware)
-app.add_middleware(SecurityHeadersMiddleware)
-_allowed_origins = get_allowed_origins()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_allowed_origins,
-    allow_credentials=bool(_allowed_origins) and "*" not in _allowed_origins,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=[
-        "Authorization",
-        "Content-Type",
-        "Accept",
-        "X-Simulate-Groups",
-        "X-CSRF-Token",
-        "X-Correlation-ID",
-        "X-Target-Environment",
-        "Idempotency-Key",
-    ],
-)
+register_platform_middleware(app, allowed_origins=get_allowed_origins())
+register_brand_asset_routes(app, favicon_path=FAVICON_PATH, logo_svg=LOGO_MARK_RAW_SVG)
 
 app.include_router(health.router)
 app.include_router(auth_router.router)

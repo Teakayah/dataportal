@@ -17,7 +17,7 @@ jobs:
       requirements-file: "requirements.txt"
       requirements-dev-file: "requirements-dev.txt"
       platform-common-repository: Teakayah/data-platform-common
-      platform-common-ref: feat/common-platform
+      platform-common-ref: ${{ vars.PLATFORM_COMMON_REF || 'feat/common-platform' }}
       bandit-targets: "src app.py"
       locale-dir: "locale"
       pytest-args: "tests/ -q"

@@ -6,6 +6,8 @@ from urllib.parse import urlencode
 
 import streamlit as st
 from platform_core.auth import safe_external_href
+from platform_core.preferences import ThemePreferences
+from platform_ui.chrome import append_theme_query_param
 from platform_ui.state import (
     ResilientThemePreferences,
     flush_toast as _platform_flush_toast,
@@ -13,10 +15,12 @@ from platform_ui.state import (
     run_async,
     sync_query_param,
 )
+from platform_ui.theme import get_theme_mode as _platform_get_theme_mode
+from platform_ui.tokens import ALLOWED_THEME_MODES
 
 from src.auth import AuthenticatedUser, _infer_department, get_mock_personas
 from src.config import get_admin_groups, get_tenant_id, platform_auth_enabled
-from src.db import get_runtime, upsert_preference
+from src.db import get_legacy_user_theme_mode, get_runtime, shared_theme_preferences, upsert_preference
 from src.platform_auth import browser_auth
 from src.services.analytics import record_event
 from src.services import demo_handoff
@@ -31,6 +35,9 @@ class PortalThemePreferences(ResilientThemePreferences):
 
     def __init__(self, principal_id: str) -> None:
         super().__init__(get_runtime, principal_id=principal_id)
+
+    def load(self) -> str | None:
+        return super().load() or get_legacy_user_theme_mode(self.principal_id.partition(":")[2])
 
 
 def init_portal_state() -> None:
@@ -207,9 +214,14 @@ def tracked_asset_url(
     safe_fallback = safe_external_href(fallback_url)
     if not safe_fallback:
         return None
+    active_theme = _platform_get_theme_mode() if asset_type in ("app", "table") else None
     if not is_simulating and (demo_handoff.get_handoff_secret() or platform_auth_enabled()):
-        qs = urlencode({"asset_type": asset_type, "asset_id": asset_id})
-        return f"/api/v1/portal/go?{qs}"
+        params: dict[str, str] = {"asset_type": asset_type, "asset_id": asset_id}
+        if active_theme in ALLOWED_THEME_MODES:
+            params["theme"] = active_theme
+        return f"/api/v1/portal/go?{urlencode(params)}"
+    if active_theme in ALLOWED_THEME_MODES:
+        return append_theme_query_param(safe_fallback, active_theme)
     return safe_fallback
 
 
@@ -237,12 +249,12 @@ def record_recent_and_event(
     return event_id
 
 
-def get_theme_preferences_for_user(user: Optional[AuthenticatedUser]) -> Optional[PortalThemePreferences]:
+def get_theme_preferences_for_user(user: Optional[AuthenticatedUser]) -> ThemePreferences | None:
     """Return a durable ``PortalThemePreferences`` store when a user is signed in."""
     if user is None:
         return None
     tenant = get_tenant_id() or "default"
-    return PortalThemePreferences(f"{tenant}:{user.oid}")
+    return shared_theme_preferences(user.oid, fallback=PortalThemePreferences(f"{tenant}:{user.oid}"))
 
 
 def log_ui_event(

@@ -584,6 +584,63 @@ def test_assistant_intents_rbac_and_optional_llm(client, monkeypatch):
     assert "Grant Budget & Encumbrance Variance" in llm_fallback["summary"]
 
 
+def test_assistant_french_strict_domain_lineage_and_access_ranking(client):
+    """Guided assistant handles FR accents, strict domain filter, lineage pull, and access ranking."""
+    # 1. French accented query resolves Finance grant dashboards & localized FR summary
+    fr_grant = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="kpi_dashboard",
+            question="Subventions, périodes budgétaires et engagements",
+            effective_groups=["finance_group", "all_employees"],
+            locale="fr",
+        )
+    )
+    assert any(d["dashboard_id"] == "db-budget-variance" for d in fr_grant["dashboards"])
+    assert "Ouvrez" in fr_grant["summary"]
+    assert fr_grant["recommended_action"] == "Ouvrir dans Power BI"
+
+    # 2. Strict domain="IT" filter must exclude Finance dashboards & tables
+    it_only = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="kpi_dashboard",
+            question="grant budget variance",
+            effective_groups=["finance_group", "it_group", "all_employees"],
+            domain="IT",
+        )
+    )
+    assert not any(d["domain"] == "Finance" for d in it_only["dashboards"])
+    assert not any((t.get("domain") or "") == "Finance" for t in it_only["tables"])
+
+    # 3. lineage_trace pulls linked Unity Catalog tables from top-matched dashboard
+    lineage = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="lineage_trace",
+            question="Grant Budget Variance",
+            effective_groups=["finance_group", "all_employees"],
+            domain="Finance",
+        )
+    )
+    assert lineage["dashboards"][0].get("linked_tables")
+    assert any(
+        t["full_name"] == "research_org.finance.grant_awards"
+        for t in lineage["tables"]
+    )
+    assert lineage["recommended_action"] == "Trace source datasets"
+
+    # 4. access_help ranks restricted dashboards ahead of granted dashboards
+    acc_rank = asyncio.run(
+        assistant.answer_where_to_find(
+            intent="access_help",
+            question="budget grant research",
+            effective_groups=["finance_group", "all_employees"],
+        )
+    )
+    if any(not d["has_access"] for d in acc_rank["dashboards"]) and any(
+        d["has_access"] for d in acc_rank["dashboards"]
+    ):
+        assert not acc_rank["dashboards"][0]["has_access"]
+
+
 def test_analytics_events_insights_outbox_and_csv(client):
     """Verify event recording, utilization aggregation, outbox enqueueing, and CSV serialization."""
     ev_id = analytics.record_event(
@@ -825,19 +882,20 @@ def test_dd_client_forwards_enriched_metadata(client, monkeypatch):
                     ],
                     request=req,
                 )
-            if url.endswith("/api/v1/search"):
+            if url.endswith("/api/v1/search/datasets"):
+                assert params == {"q": "encumbrances", "offset": 0, "limit": 50}
                 return httpx.Response(
                     200,
-                    json=[
+                    json={"total_count": 1, "results": [
                         {
                             "full_name": "research_org.finance.encumbrances",
-                            "description": "Committed but unspent funds.",
+                            "table_description": "Committed but unspent funds.",
                             "steward_email": "finance.steward@research-org.ca",
                             "domain": "Finance",
                             "dq_score": "88",
                             "dq_status": "PASS",
                         }
-                    ],
+                    ]},
                     request=req,
                 )
             if url.endswith("/api/v1/tables/research_org/finance/grant_awards"):
@@ -1628,3 +1686,55 @@ def test_joint_browser_login_uses_a_cookie_and_resumes_dictionary_link(client, m
 
     monkeypatch.setenv("ENVIRONMENT", "production")
     assert client.post("/api/v1/auth/demo-browser-login", data=form, follow_redirects=False).status_code == 404
+
+
+def test_demo_session_theme_roundtrip_and_browser_login_cookie(client, monkeypatch):
+    secret = "theme-key-" + "x" * 38
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", secret)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    trusted = {"X-Demo-Handoff-Key": secret}
+
+    # Sign in and persist a dark preference on the active demo session from Dictionary
+    login = client.post("/api/v1/auth/mock-login", json={"persona": "finance"})
+    assert login.status_code == 200
+    session_id = client.cookies.get("dd_portal_session")
+    assert session_id and session_id.startswith("demo-session-")
+
+    sync_resp = client.post(
+        "/api/v1/auth/demo-session/theme",
+        json={"session": session_id, "theme_mode": "dark"},
+        headers=trusted,
+    )
+    assert sync_resp.status_code == 200
+    assert sync_resp.json() == {"theme_mode": "dark"}
+
+    # validate_demo_session & demo-handoff/redeem return the saved theme_mode
+    session_resp = client.post("/api/v1/auth/demo-session", json={"session": session_id}, headers=trusted)
+    assert session_resp.status_code == 200
+    assert session_resp.json() == {"persona": "finance", "theme_mode": "dark"}
+
+    handoff = client.get("/api/v1/auth/demo-handoff?table=research_org.finance.encumbrances", follow_redirects=False)
+    assert handoff.status_code == 303
+    handoff_query = parse_qs(urlsplit(handoff.headers["location"]).query)
+    assert handoff_query.get("theme") == ["dark"]
+    redeemed = client.post(
+        "/api/v1/auth/demo-handoff/redeem",
+        json={"code": handoff_query["demo_handoff"][0]},
+        headers=trusted,
+    )
+    assert redeemed.status_code == 200
+    assert redeemed.json()["theme_mode"] == "dark"
+
+    # Fresh browser login from Dictionary sign-in flow propagates saved dark preference in cookie and handoff URL
+    client.cookies.clear()
+    table = "research_org.finance.encumbrances"
+    logged_in = client.post(
+        "/api/v1/auth/demo-browser-login",
+        data={"persona": "finance", "open_dictionary": "1", "table": table},
+        headers={"Origin": "http://localhost:8000"},
+        follow_redirects=False,
+    )
+    assert logged_in.status_code == 303
+    assert f"theme=dark" in logged_in.headers["location"]
+    assert client.cookies.get("platform_theme_mode") == "dark"

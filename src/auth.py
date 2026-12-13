@@ -282,75 +282,73 @@ def _get_jwt_validator(tenant_id: str, audience: str) -> EntraJWTValidator:
     return validator
 
 
-async def validate_token(
+def _resolve_session_token(token: str) -> AuthenticatedUser:
+    """Resolve an opaque portal session token from the Redis session store."""
+    rec = session_store.get_session(token)
+    if not rec:
+        raise ValueError("Expired or invalid session")
+    raw_tok = rec.get("raw_token")
+    if isinstance(raw_tok, str) and raw_tok.startswith("mock-") and not is_mock_auth_enabled():
+        session_store.revoke_session(token)
+        raise ValueError("Mock sessions are disabled outside development mode")
+    return AuthenticatedUser(
+        oid=rec["oid"],
+        email=rec["email"],
+        name=rec["name"],
+        department=rec["department"],
+        groups=list(rec["groups"]),
+        roles=list(rec["roles"]),
+        raw_token=raw_tok,
+    )
+
+
+def _resolve_mock_token(token: str) -> AuthenticatedUser:
+    """Resolve a ``mock-<persona>`` sentinel token when mock auth is enabled."""
+    persona_key = token[5:].strip().lower()
+    role_mock = MOCK_ROLE_TOKENS.get(persona_key)
+    if role_mock:
+        return AuthenticatedUser(
+            oid=f"mock-oid-{role_mock['id']}",
+            email=role_mock["email"],
+            name=role_mock["name"],
+            department=role_mock["department"],
+            groups=list(role_mock["groups"]),
+            roles=list(role_mock["roles"]),
+            raw_token=token,
+        )
+    persona = get_mock_personas().get(persona_key)
+    if persona:
+        roles = ["admin"] if not get_admin_groups().isdisjoint(persona["groups"]) else []
+        return AuthenticatedUser(
+            oid=f"mock-oid-{persona['id']}",
+            email=persona["email"],
+            name=persona["name"],
+            department=persona["department"],
+            groups=list(persona["groups"]),
+            roles=roles,
+            raw_token=token,
+        )
+    platform_user = resolve_mock_persona(token)
+    if platform_user is not None:
+        return AuthenticatedUser(
+            oid=platform_user.oid,
+            email=platform_user.email,
+            name=platform_user.name,
+            department=platform_user.department or _infer_department(list(platform_user.groups)),
+            groups=list(platform_user.groups),
+            roles=list(platform_user.roles),
+            raw_token=token,
+        )
+    raise ValueError(f"Unknown mock persona: {persona_key}")
+
+
+async def _validate_entra_token(
     token: str,
     *,
     audience_override: Optional[str] = None,
     expected_nonce: Optional[str] = None,
 ) -> AuthenticatedUser:
-    """Validate a Bearer token via ``platform_core.auth.EntraJWTValidator`` (PyJWT) or dev mock."""
-    if token.startswith(session_store.SESSION_PREFIX):
-        rec = session_store.get_session(token)
-        if not rec:
-            raise ValueError("Expired or invalid session")
-        raw_tok = rec.get("raw_token")
-        if isinstance(raw_tok, str) and raw_tok.startswith("mock-") and not is_mock_auth_enabled():
-            session_store.revoke_session(token)
-            raise ValueError("Mock sessions are disabled outside development mode")
-        return AuthenticatedUser(
-            oid=rec["oid"],
-            email=rec["email"],
-            name=rec["name"],
-            department=rec["department"],
-            groups=list(rec["groups"]),
-            roles=list(rec["roles"]),
-            raw_token=raw_tok,
-        )
-
-    if is_mock_auth_enabled() and token.startswith(demo_handoff.SESSION_PREFIX):
-        persona_key = demo_handoff.session_persona(token) if demo_handoff.get_handoff_secret() else None
-        if not persona_key:
-            raise ValueError("Expired demo session")
-        token = f"mock-{persona_key}"
-
-    if is_mock_auth_enabled() and token.startswith("mock-"):
-        persona_key = token[5:].strip().lower()
-        role_mock = MOCK_ROLE_TOKENS.get(persona_key)
-        if role_mock:
-            return AuthenticatedUser(
-                oid=f"mock-oid-{role_mock['id']}",
-                email=role_mock["email"],
-                name=role_mock["name"],
-                department=role_mock["department"],
-                groups=list(role_mock["groups"]),
-                roles=list(role_mock["roles"]),
-                raw_token=token,
-            )
-        persona = get_mock_personas().get(persona_key)
-        if persona:
-            roles = ["admin"] if not get_admin_groups().isdisjoint(persona["groups"]) else []
-            return AuthenticatedUser(
-                oid=f"mock-oid-{persona['id']}",
-                email=persona["email"],
-                name=persona["name"],
-                department=persona["department"],
-                groups=list(persona["groups"]),
-                roles=roles,
-                raw_token=token,
-            )
-        platform_user = resolve_mock_persona(token)
-        if platform_user is not None:
-            return AuthenticatedUser(
-                oid=platform_user.oid,
-                email=platform_user.email,
-                name=platform_user.name,
-                department=platform_user.department or _infer_department(list(platform_user.groups)),
-                groups=list(platform_user.groups),
-                roles=list(platform_user.roles),
-                raw_token=token,
-            )
-        raise ValueError(f"Unknown mock persona: {persona_key}")
-
+    """Validate an Entra ID JWT and resolve any Graph group overage claims."""
     tenant_id = get_tenant_id()
     audience = audience_override or get_api_audience()
     if not tenant_id or not audience:
@@ -382,7 +380,6 @@ async def validate_token(
             raise ValueError("Invalid OIDC token nonce")
 
     groups = list(core_user.groups)
-    # Handle Graph group overage (>200 groups) via OBO + Redis-cached Graph resolution
     if not groups and "groups" in (claims.get("_claim_names") or {}):
         try:
             obo = await validator.exchange_obo_token(
@@ -411,6 +408,30 @@ async def validate_token(
         groups=groups,
         roles=all_roles,
         raw_token=token,
+    )
+
+
+async def validate_token(
+    token: str,
+    *,
+    audience_override: Optional[str] = None,
+    expected_nonce: Optional[str] = None,
+) -> AuthenticatedUser:
+    """Validate a Bearer token via ``platform_core.auth.EntraJWTValidator`` (PyJWT) or dev mock."""
+    if token.startswith(session_store.SESSION_PREFIX):
+        return _resolve_session_token(token)
+
+    if is_mock_auth_enabled() and token.startswith(demo_handoff.SESSION_PREFIX):
+        persona_key = demo_handoff.session_persona(token) if demo_handoff.get_handoff_secret() else None
+        if not persona_key:
+            raise ValueError("Expired demo session")
+        token = f"mock-{persona_key}"
+
+    if is_mock_auth_enabled() and token.startswith("mock-"):
+        return _resolve_mock_token(token)
+
+    return await _validate_entra_token(
+        token, audience_override=audience_override, expected_nonce=expected_nonce
     )
 
 

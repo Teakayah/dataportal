@@ -54,19 +54,10 @@ from src.ui.i18n import (
 )
 from src.ui.state import run_async
 
-def _render_insights(user: AuthenticatedUser, *, locale: str) -> None:
-    render_section_header(
-        t("admin.analytics_title", locale=locale),
-        eyebrow=t("admin.analytics_eyebrow", locale=locale, days=format_number_locale(30, locale=locale)),
-        level=2,
-    )
-
+def _render_insights_toolbar(user: AuthenticatedUser, *, locale: str) -> None:
+    """Render refresh, CSV export, and operator sync actions."""
     with st.container(horizontal=True, gap="small"):
-        if st.button(
-            t("admin.refresh", locale=locale),
-            key="admin_refresh_insights",
-            icon=material_icon("refresh"),
-        ):
+        if st.button(t("admin.refresh", locale=locale), key="admin_refresh_insights", icon=material_icon("refresh")):
             st.rerun()
         csv_data = export_events_csv(days=30)
         st.download_button(
@@ -128,36 +119,21 @@ def _render_insights(user: AuthenticatedUser, *, locale: str) -> None:
                 )
             )
 
-    status_info = get_portal_status_metrics()
-    render_status_card(
-        status_value="healthy",
-        service_name="data-portal",
-        watermark_iso=status_info.get("last_successful_sync_at"),
-        locale=locale,
-    )
 
-    insights = get_utilization_insights(days=30)
-    summary = insights["summary"]
+def _render_insights_kpis(summary: dict[str, Any], *, locale: str) -> None:
+    """Render summary KPI strip for 30-day utilization metrics."""
     render_kpi_strip(
         [
             {
                 "eyebrow": t("admin.kpi_dau_mau", locale=locale),
                 "value": format_number_locale(int(summary["dau"]), locale=locale),
                 "suffix": f"/ {format_number_locale(int(summary['mau']), locale=locale)}",
-                "meta": t(
-                    "admin.kpi_wau_active",
-                    locale=locale,
-                    wau=format_number_locale(int(summary.get("wau") or 0), locale=locale),
-                ),
+                "meta": t("admin.kpi_wau_active", locale=locale, wau=format_number_locale(int(summary.get("wau") or 0), locale=locale)),
             },
             {
                 "eyebrow": t("admin.kpi_pbi_opens", locale=locale),
                 "value": format_number_locale(int(summary["pbi_opens"]), locale=locale),
-                "meta": t(
-                    "admin.kpi_total_events",
-                    locale=locale,
-                    count=format_number_locale(int(summary.get("total_events") or 0), locale=locale),
-                ),
+                "meta": t("admin.kpi_total_events", locale=locale, count=format_number_locale(int(summary.get("total_events") or 0), locale=locale)),
             },
             {
                 "eyebrow": t("admin.kpi_dd_handoffs", locale=locale),
@@ -186,12 +162,9 @@ def _render_insights(user: AuthenticatedUser, *, locale: str) -> None:
         ]
     )
 
-    if st.button(
-        t("admin.view_search_gaps", locale=locale), key="admin_view_search_gaps", icon=material_icon("search"),
-    ):
-        st.session_state["portal_admin_subtab"] = "search_gaps"
-        st.rerun()
 
+def _render_insights_breakdowns(insights: dict[str, Any], *, locale: str) -> None:
+    """Render daily trend chart, department breakdown, and top assets table."""
     daily_trend = insights.get("daily_trend") or []
     if daily_trend:
         render_eyebrow(t("admin.analytics_eyebrow", locale=locale, days=format_number_locale(14, locale=locale)))
@@ -235,37 +208,65 @@ def _render_insights(user: AuthenticatedUser, *, locale: str) -> None:
         top_assets = insights.get("top_assets") or []
         if not top_assets:
             st.caption("—")
-        else:
-            headers = [
-                t("admin.col_asset", locale=locale),
-                t("admin.col_domain", locale=locale),
-                t("admin.col_opens", locale=locale),
-                t("admin.col_users", locale=locale),
-            ]
-            rows = []
-            for item in top_assets:
-                atype = str(item.get("asset_type") or "dashboard")
-                aname = str(item.get("asset_name") or item.get("asset_id") or "")
-                display_name = format_table_title(aname) if atype == "table" else aname
-                sub = (
-                    f"{t('shelf.asset.table', locale=locale)} · {aname}"
-                    if atype == "table"
-                    else t(f"shelf.asset.{atype}", locale=locale)
-                )
-                rows.append(
-                    [
-                        {"text": display_name, "subtext": sub},
-                        format_domain(str(item.get("domain") or "—"), locale=locale),
-                        format_number_locale(int(item.get("opens") or 0), locale=locale),
-                        format_number_locale(int(item.get("unique_users") or 0), locale=locale),
-                    ]
-                )
-            render_editorial_table(
-                headers,
-                rows,
-                caption=t("admin.top_assets_caption", locale=locale),
-                right_align_cols={2, 3},
+            return
+        headers = [
+            t("admin.col_asset", locale=locale),
+            t("admin.col_domain", locale=locale),
+            t("admin.col_opens", locale=locale),
+            t("admin.col_users", locale=locale),
+        ]
+        rows = []
+        for item in top_assets:
+            atype = str(item.get("asset_type") or "dashboard")
+            aname = str(item.get("asset_name") or item.get("asset_id") or "")
+            display_name = format_table_title(aname) if atype == "table" else aname
+            sub = (
+                f"{t('shelf.asset.table', locale=locale)} · {aname}"
+                if atype == "table"
+                else t(f"shelf.asset.{atype}", locale=locale)
             )
+            rows.append(
+                [
+                    {"text": display_name, "subtext": sub},
+                    format_domain(str(item.get("domain") or "—"), locale=locale),
+                    format_number_locale(int(item.get("opens") or 0), locale=locale),
+                    format_number_locale(int(item.get("unique_users") or 0), locale=locale),
+                ]
+            )
+        render_editorial_table(
+            headers,
+            rows,
+            caption=t("admin.top_assets_caption", locale=locale),
+            right_align_cols={2, 3},
+        )
+
+
+def _render_insights(user: AuthenticatedUser, *, locale: str) -> None:
+    render_section_header(
+        t("admin.analytics_title", locale=locale),
+        eyebrow=t("admin.analytics_eyebrow", locale=locale, days=format_number_locale(30, locale=locale)),
+        level=2,
+    )
+    _render_insights_toolbar(user, locale=locale)
+
+    status_info = get_portal_status_metrics()
+    render_status_card(
+        status_value="healthy",
+        service_name="data-portal",
+        watermark_iso=status_info.get("last_successful_sync_at"),
+        locale=locale,
+    )
+
+    insights = get_utilization_insights(days=30)
+    _render_insights_kpis(insights["summary"], locale=locale)
+
+    if st.button(
+        t("admin.view_search_gaps", locale=locale), key="admin_view_search_gaps", icon=material_icon("search"),
+    ):
+        st.session_state["portal_admin_subtab"] = "search_gaps"
+        st.rerun()
+
+    _render_insights_breakdowns(insights, locale=locale)
 
 def _render_search_gaps(user: AuthenticatedUser, *, locale: str) -> None:
     title = t("admin.search_gaps_tab", locale=locale)
@@ -386,6 +387,272 @@ def _render_requests_panel(user: AuthenticatedUser, *, locale: str) -> None:
                 st.caption(str(req["resolved_by"]))
 
 
+def _render_catalog_dashboards_tab(
+    user: AuthenticatedUser,
+    dashboards: list[dict],
+    workspaces: list[dict],
+    *,
+    locale: str,
+) -> None:
+    col_list, col_form = st.columns([1.2, 1], gap="large")
+    with col_list:
+        render_eyebrow(t("admin.dashboards_registered", locale=locale))
+        for db in dashboards:
+            db_id = db["dashboard_id"]
+            with st.container(border=True):
+                c1, c2 = st.columns([5, 1], vertical_alignment="center")
+                with c1:
+                    st.markdown(f"**{db['name']}**")
+                    ws_label = db.get("workspace_name") or db["workspace_id"]
+                    req_grps = format_group_list(db.get("required_groups") or (), locale=locale) or "—"
+                    linked = ", ".join(db.get("linked_tables") or ()) or t("admin.no_linked_tables", locale=locale)
+                    st.caption(f"{ws_label} · {format_domain(db['domain'], locale=locale)} · {req_grps}")
+                    st.caption(f"`{linked}`")
+                with c2:
+                    if st.button(
+                        "",
+                        key=f"adm_del_db_{db_id}",
+                        help=t("admin.delete_item", locale=locale, name=db["name"]),
+                        icon=material_icon("trash"),
+                    ):
+                        delete_dashboard(db_id)
+                        record_admin_audit(
+                            correlation_id=str(uuid.uuid4()),
+                            actor_email=user.email,
+                            actor_role=user.primary_admin_role,
+                            action="dashboard_delete",
+                            resource=f"dashboard:{db_id}",
+                            outcome="success",
+                        )
+                        st.rerun()
+
+    with col_form:
+        pending_prefill = st.session_state.pop("portal_pending_catalog_prefill", None)
+        if pending_prefill is not None:
+            st.session_state["adm_db_name"] = str(pending_prefill)
+        if st.session_state.pop("portal_clear_db_form", False):
+            for _k in ("adm_db_name", "adm_db_desc", "adm_db_tbls"):
+                st.session_state.pop(_k, None)
+        with st.form("admin_add_db_form"):
+            render_eyebrow(t("admin.add_dashboard", locale=locale))
+            ws_name_by_id = {w["workspace_id"]: w["name"] for w in workspaces}
+            ws_ids = [w["workspace_id"] for w in workspaces]
+            db_ws = st.selectbox(
+                t("admin.db_workspace", locale=locale),
+                options=ws_ids,
+                format_func=lambda wid: ws_name_by_id.get(wid, wid),
+                key="adm_db_ws",
+            )
+            prefill = str(st.session_state.get("portal_catalog_prefill_title") or "")
+            db_name = st.text_input(t("admin.db_name", locale=locale), value=prefill, key="adm_db_name")
+            db_domain = st.text_input(t("admin.db_domain", locale=locale), value="Enterprise", key="adm_db_dom")
+            db_steward = st.text_input(t("admin.db_steward", locale=locale), value=user.email, key="adm_db_steward")
+            db_desc = st.text_area(t("admin.db_desc", locale=locale), key="adm_db_desc", height=80)
+            db_url = st.text_input(
+                t("admin.db_url", locale=locale),
+                value="https://app.powerbi.com/reports/new",
+                key="adm_db_url",
+            )
+            db_groups = st.text_input(t("admin.db_groups", locale=locale), value="SELECT_ALL_USERS", key="adm_db_grps")
+            db_tables = st.text_input(t("admin.db_tables", locale=locale), key="adm_db_tbls")
+            db_feat = st.checkbox(t("admin.db_featured", locale=locale), value=False, key="adm_db_feat")
+            if st.form_submit_button(
+                t("admin.publish_dashboard", locale=locale),
+                type="primary",
+                icon=material_icon("plus"),
+            ):
+                try:
+                    saved_db = upsert_dashboard(
+                        {
+                            "workspace_id": db_ws,
+                            "name": db_name.strip(),
+                            "domain": db_domain.strip(),
+                            "steward_email": db_steward.strip(),
+                            "description": db_desc.strip(),
+                            "embed_or_deep_url": db_url.strip(),
+                            "groups": [g.strip() for g in db_groups.split(",") if g.strip()],
+                            "linked_tables": [tb.strip() for tb in db_tables.split(",") if tb.strip()],
+                            "is_featured": db_feat,
+                        }
+                    )
+                    record_admin_audit(
+                        correlation_id=str(uuid.uuid4()),
+                        actor_email=user.email,
+                        actor_role=user.primary_admin_role,
+                        action="dashboard_upsert",
+                        resource=f"dashboard:{saved_db['dashboard_id']}",
+                        outcome="success",
+                    )
+                    st.session_state["portal_catalog_prefill_title"] = ""
+                    st.session_state["portal_clear_db_form"] = True
+                    st.success(t("admin.dashboard_published", locale=locale))
+                    st.rerun()
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Dashboard save failed: %s", type(exc).__name__)
+                    st.error(t("admin.dashboard_save_failed", locale=locale))
+
+
+def _render_catalog_workspaces_tab(
+    user: AuthenticatedUser,
+    workspaces: list[dict],
+    *,
+    locale: str,
+) -> None:
+    col_ws_list, col_ws_form = st.columns([1.2, 1], gap="large")
+    with col_ws_list:
+        render_eyebrow(t("admin.workspaces_registered", locale=locale))
+        for ws in workspaces:
+            ws_id = ws["workspace_id"]
+            with st.container(border=True):
+                c1, c2 = st.columns([5, 1], vertical_alignment="center")
+                with c1:
+                    st.markdown(f"**{ws['name']}** · {format_domain(ws['domain'], locale=locale)}")
+                    req_grps = format_group_list(ws.get("required_groups") or (), locale=locale) or "—"
+                    st.caption(f"{ws['steward_email']} · {req_grps}")
+                with c2:
+                    if st.button(
+                        "",
+                        key=f"adm_del_ws_{ws_id}",
+                        help=t("admin.delete_item", locale=locale, name=ws["name"]),
+                        icon=material_icon("trash"),
+                    ):
+                        delete_workspace(ws_id)
+                        record_admin_audit(
+                            correlation_id=str(uuid.uuid4()),
+                            actor_email=user.email,
+                            actor_role=user.primary_admin_role,
+                            action="workspace_delete",
+                            resource=f"workspace:{ws_id}",
+                            outcome="success",
+                        )
+                        st.rerun()
+
+    with col_ws_form:
+        if st.session_state.pop("portal_clear_ws_form", False):
+            for _k in ("adm_ws_name", "adm_ws_desc"):
+                st.session_state.pop(_k, None)
+        with st.form("admin_add_ws_form"):
+            render_eyebrow(t("admin.add_workspace", locale=locale))
+            ws_name = st.text_input(t("admin.ws_name", locale=locale), key="adm_ws_name")
+            ws_domain = st.text_input(t("admin.db_domain", locale=locale), value="Enterprise", key="adm_ws_dom")
+            ws_steward = st.text_input(t("admin.db_steward", locale=locale), value=user.email, key="adm_ws_steward")
+            ws_desc = st.text_input(t("admin.db_desc", locale=locale), key="adm_ws_desc")
+            ws_url = st.text_input(
+                t("admin.ws_url", locale=locale),
+                value="https://app.powerbi.com/groups/new",
+                key="adm_ws_url",
+            )
+            ws_groups = st.text_input(t("admin.ws_groups", locale=locale), value="SELECT_ALL_USERS", key="adm_ws_grps")
+            ws_disc = st.checkbox(t("admin.ws_discoverable", locale=locale), value=True, key="adm_ws_disc")
+            if st.form_submit_button(
+                t("admin.save_workspace", locale=locale),
+                type="primary",
+                icon=material_icon("plus"),
+            ):
+                try:
+                    saved_ws = upsert_workspace(
+                        {
+                            "name": ws_name.strip(),
+                            "domain": ws_domain.strip(),
+                            "steward_email": ws_steward.strip(),
+                            "description": ws_desc.strip(),
+                            "workspace_url": ws_url.strip(),
+                            "groups": [g.strip() for g in ws_groups.split(",") if g.strip()],
+                            "is_discoverable": ws_disc,
+                        }
+                    )
+                    record_admin_audit(
+                        correlation_id=str(uuid.uuid4()),
+                        actor_email=user.email,
+                        actor_role=user.primary_admin_role,
+                        action="workspace_upsert",
+                        resource=f"workspace:{saved_ws['workspace_id']}",
+                        outcome="success",
+                    )
+                    st.session_state["portal_clear_ws_form"] = True
+                    st.success(t("admin.workspace_saved", locale=locale))
+                    st.rerun()
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Workspace save failed: %s", type(exc).__name__)
+                    st.error(t("admin.workspace_save_failed", locale=locale))
+
+
+def _render_catalog_notices_tab(
+    user: AuthenticatedUser,
+    announcements: list[dict],
+    *,
+    locale: str,
+) -> None:
+    col_ann_list, col_ann_form = st.columns([1.2, 1], gap="large")
+    with col_ann_list:
+        render_eyebrow(t("admin.notices_title", locale=locale))
+        for ann in announcements:
+            cat_lbl = t(f"admin.cat_{ann['category']}", locale=locale)
+            render_notice_strip(
+                ann["body"],
+                title=ann["title"],
+                badge=cat_lbl,
+                badge_variant="accent",
+                icon="activity",
+                meta=t("admin.target_prefix", locale=locale, groups=", ".join(ann.get("target_groups") or ())),
+            )
+            if st.button(
+                t("admin.delete_item", locale=locale, name=ann["title"]),
+                key=f"del_ann_{ann['announcement_id']}",
+                icon=material_icon("trash"),
+            ):
+                delete_announcement(ann["announcement_id"])
+                record_admin_audit(
+                    correlation_id=str(uuid.uuid4()),
+                    actor_email=user.email,
+                    actor_role=user.primary_admin_role,
+                    action="announcement_delete",
+                    resource=f"announcement:{ann['announcement_id']}",
+                    outcome="success",
+                )
+                st.rerun()
+
+    with col_ann_form:
+        if st.session_state.pop("portal_clear_notice_form", False):
+            for _k in ("adm_notice_title", "adm_notice_body"):
+                st.session_state.pop(_k, None)
+        with st.form("admin_notice_form"):
+            render_eyebrow(t("admin.post_notice", locale=locale))
+            n_title = st.text_input(t("admin.notice_title", locale=locale), key="adm_notice_title")
+            n_cat = st.selectbox(
+                t("admin.notice_category", locale=locale),
+                options=["notice", "release", "maintenance"],
+                format_func=lambda c: t(f"admin.cat_{c}", locale=locale),
+                key="adm_notice_cat",
+            )
+            n_body = st.text_area(t("admin.notice_body", locale=locale), key="adm_notice_body")
+            n_groups = st.text_input(t("admin.notice_groups", locale=locale), value="SELECT_ALL_USERS", key="adm_notice_grps")
+            if st.form_submit_button(
+                t("admin.publish_notice", locale=locale),
+                type="primary",
+                icon=material_icon("plus"),
+            ):
+                if n_title.strip() and n_body.strip():
+                    created_ann = create_announcement(
+                        n_title.strip(),
+                        n_body.strip(),
+                        n_cat,
+                        [g.strip() for g in n_groups.split(",") if g.strip()] or ["SELECT_ALL_USERS"],
+                        user.email,
+                    )
+                    record_admin_audit(
+                        correlation_id=str(uuid.uuid4()),
+                        actor_email=user.email,
+                        actor_role=user.primary_admin_role,
+                        action="announcement_create",
+                        resource=f"announcement:{created_ann['announcement_id']}",
+                        outcome="success",
+                    )
+                    st.session_state["portal_clear_notice_form"] = True
+                    st.success(t("admin.notice_published", locale=locale))
+                    st.rerun()
+
+
 def _render_catalog_and_requests(user: AuthenticatedUser, *, locale: str) -> None:
     if not user.is_admin:
         _render_requests_panel(user, locale=locale)
@@ -434,254 +701,13 @@ def _render_catalog_and_requests(user: AuthenticatedUser, *, locale: str) -> Non
     )
 
     with tab_dashboards:
-        col_list, col_form = st.columns([1.2, 1], gap="large")
-        with col_list:
-            render_eyebrow(t("admin.dashboards_registered", locale=locale))
-            for db in dashboards:
-                db_id = db["dashboard_id"]
-                with st.container(border=True):
-                    c1, c2 = st.columns([5, 1], vertical_alignment="center")
-                    with c1:
-                        st.markdown(f"**{db['name']}**")
-                        ws_label = db.get("workspace_name") or db["workspace_id"]
-                        req_grps = format_group_list(db.get("required_groups") or (), locale=locale) or "—"
-                        linked = ", ".join(db.get("linked_tables") or ()) or t("admin.no_linked_tables", locale=locale)
-                        st.caption(f"{ws_label} · {format_domain(db['domain'], locale=locale)} · {req_grps}")
-                        st.caption(f"`{linked}`")
-                    with c2:
-                        if st.button(
-                            "",
-                            key=f"adm_del_db_{db_id}",
-                            help=t("admin.delete_item", locale=locale, name=db["name"]),
-                            icon=material_icon("trash"),
-                        ):
-                            delete_dashboard(db_id)
-                            record_admin_audit(
-                                correlation_id=str(uuid.uuid4()),
-                                actor_email=user.email,
-                                actor_role=user.primary_admin_role,
-                                action="dashboard_delete",
-                                resource=f"dashboard:{db_id}",
-                                outcome="success",
-                            )
-                            st.rerun()
-
-        with col_form:
-            pending_prefill = st.session_state.pop("portal_pending_catalog_prefill", None)
-            if pending_prefill is not None:
-                st.session_state["adm_db_name"] = str(pending_prefill)
-            if st.session_state.pop("portal_clear_db_form", False):
-                for _k in ("adm_db_name", "adm_db_desc", "adm_db_tbls"):
-                    st.session_state.pop(_k, None)
-            with st.form("admin_add_db_form"):
-                render_eyebrow(t("admin.add_dashboard", locale=locale))
-                ws_name_by_id = {w["workspace_id"]: w["name"] for w in workspaces}
-                ws_ids = [w["workspace_id"] for w in workspaces]
-                db_ws = st.selectbox(
-                    t("admin.db_workspace", locale=locale),
-                    options=ws_ids,
-                    format_func=lambda wid: ws_name_by_id.get(wid, wid),
-                    key="adm_db_ws",
-                )
-                prefill = str(st.session_state.get("portal_catalog_prefill_title") or "")
-                db_name = st.text_input(t("admin.db_name", locale=locale), value=prefill, key="adm_db_name")
-                db_domain = st.text_input(t("admin.db_domain", locale=locale), value="Enterprise", key="adm_db_dom")
-                db_steward = st.text_input(t("admin.db_steward", locale=locale), value=user.email, key="adm_db_steward")
-                db_desc = st.text_area(t("admin.db_desc", locale=locale), key="adm_db_desc", height=80)
-                db_url = st.text_input(
-                    t("admin.db_url", locale=locale),
-                    value="https://app.powerbi.com/reports/new",
-                    key="adm_db_url",
-                )
-                db_groups = st.text_input(t("admin.db_groups", locale=locale), value="SELECT_ALL_USERS", key="adm_db_grps")
-                db_tables = st.text_input(t("admin.db_tables", locale=locale), key="adm_db_tbls")
-                db_feat = st.checkbox(t("admin.db_featured", locale=locale), value=False, key="adm_db_feat")
-                if st.form_submit_button(
-                    t("admin.publish_dashboard", locale=locale),
-                    type="primary",
-                    icon=material_icon("plus"),
-                ):
-                    try:
-                        saved_db = upsert_dashboard(
-                            {
-                                "workspace_id": db_ws,
-                                "name": db_name.strip(),
-                                "domain": db_domain.strip(),
-                                "steward_email": db_steward.strip(),
-                                "description": db_desc.strip(),
-                                "embed_or_deep_url": db_url.strip(),
-                                "groups": [g.strip() for g in db_groups.split(",") if g.strip()],
-                                "linked_tables": [tb.strip() for tb in db_tables.split(",") if tb.strip()],
-                                "is_featured": db_feat,
-                            }
-                        )
-                        record_admin_audit(
-                            correlation_id=str(uuid.uuid4()),
-                            actor_email=user.email,
-                            actor_role=user.primary_admin_role,
-                            action="dashboard_upsert",
-                            resource=f"dashboard:{saved_db['dashboard_id']}",
-                            outcome="success",
-                        )
-                        st.session_state["portal_catalog_prefill_title"] = ""
-                        st.session_state["portal_clear_db_form"] = True
-                        st.success(t("admin.dashboard_published", locale=locale))
-                        st.rerun()
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning("Dashboard save failed: %s", type(exc).__name__)
-                        st.error(t("admin.dashboard_save_failed", locale=locale))
-
+        _render_catalog_dashboards_tab(user, dashboards, workspaces, locale=locale)
     with tab_workspaces:
-        col_ws_list, col_ws_form = st.columns([1.2, 1], gap="large")
-        with col_ws_list:
-            render_eyebrow(t("admin.workspaces_registered", locale=locale))
-            for ws in workspaces:
-                ws_id = ws["workspace_id"]
-                with st.container(border=True):
-                    c1, c2 = st.columns([5, 1], vertical_alignment="center")
-                    with c1:
-                        st.markdown(f"**{ws['name']}** · {format_domain(ws['domain'], locale=locale)}")
-                        req_grps = format_group_list(ws.get("required_groups") or (), locale=locale) or "—"
-                        st.caption(f"{ws['steward_email']} · {req_grps}")
-                    with c2:
-                        if st.button(
-                            "",
-                            key=f"adm_del_ws_{ws_id}",
-                            help=t("admin.delete_item", locale=locale, name=ws["name"]),
-                            icon=material_icon("trash"),
-                        ):
-                            delete_workspace(ws_id)
-                            record_admin_audit(
-                                correlation_id=str(uuid.uuid4()),
-                                actor_email=user.email,
-                                actor_role=user.primary_admin_role,
-                                action="workspace_delete",
-                                resource=f"workspace:{ws_id}",
-                                outcome="success",
-                            )
-                            st.rerun()
-
-        with col_ws_form:
-            if st.session_state.pop("portal_clear_ws_form", False):
-                for _k in ("adm_ws_name", "adm_ws_desc"):
-                    st.session_state.pop(_k, None)
-            with st.form("admin_add_ws_form"):
-                render_eyebrow(t("admin.add_workspace", locale=locale))
-                ws_name = st.text_input(t("admin.ws_name", locale=locale), key="adm_ws_name")
-                ws_domain = st.text_input(t("admin.db_domain", locale=locale), value="Enterprise", key="adm_ws_dom")
-                ws_steward = st.text_input(t("admin.db_steward", locale=locale), value=user.email, key="adm_ws_steward")
-                ws_desc = st.text_input(t("admin.db_desc", locale=locale), key="adm_ws_desc")
-                ws_url = st.text_input(
-                    t("admin.ws_url", locale=locale),
-                    value="https://app.powerbi.com/groups/new",
-                    key="adm_ws_url",
-                )
-                ws_groups = st.text_input(t("admin.ws_groups", locale=locale), value="SELECT_ALL_USERS", key="adm_ws_grps")
-                ws_disc = st.checkbox(t("admin.ws_discoverable", locale=locale), value=True, key="adm_ws_disc")
-                if st.form_submit_button(
-                    t("admin.save_workspace", locale=locale),
-                    type="primary",
-                    icon=material_icon("plus"),
-                ):
-                    try:
-                        saved_ws = upsert_workspace(
-                            {
-                                "name": ws_name.strip(),
-                                "domain": ws_domain.strip(),
-                                "steward_email": ws_steward.strip(),
-                                "description": ws_desc.strip(),
-                                "workspace_url": ws_url.strip(),
-                                "groups": [g.strip() for g in ws_groups.split(",") if g.strip()],
-                                "is_discoverable": ws_disc,
-                            }
-                        )
-                        record_admin_audit(
-                            correlation_id=str(uuid.uuid4()),
-                            actor_email=user.email,
-                            actor_role=user.primary_admin_role,
-                            action="workspace_upsert",
-                            resource=f"workspace:{saved_ws['workspace_id']}",
-                            outcome="success",
-                        )
-                        st.session_state["portal_clear_ws_form"] = True
-                        st.success(t("admin.workspace_saved", locale=locale))
-                        st.rerun()
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning("Workspace save failed: %s", type(exc).__name__)
-                        st.error(t("admin.workspace_save_failed", locale=locale))
-
+        _render_catalog_workspaces_tab(user, workspaces, locale=locale)
     with tab_requests:
         _render_requests_panel(user, locale=locale)
-
     with tab_notices:
-        col_ann_list, col_ann_form = st.columns([1.2, 1], gap="large")
-        with col_ann_list:
-            render_eyebrow(t("admin.notices_title", locale=locale))
-            for ann in announcements:
-                cat_lbl = t(f"admin.cat_{ann['category']}", locale=locale)
-                render_notice_strip(
-                    ann["body"],
-                    title=ann["title"],
-                    badge=cat_lbl,
-                    badge_variant="accent",
-                    icon="activity",
-                    meta=t("admin.target_prefix", locale=locale, groups=", ".join(ann.get("target_groups") or ())),
-                )
-                if st.button(
-                    t("admin.delete_item", locale=locale, name=ann["title"]),
-                    key=f"del_ann_{ann['announcement_id']}",
-                    icon=material_icon("trash"),
-                ):
-                    delete_announcement(ann["announcement_id"])
-                    record_admin_audit(
-                        correlation_id=str(uuid.uuid4()),
-                        actor_email=user.email,
-                        actor_role=user.primary_admin_role,
-                        action="announcement_delete",
-                        resource=f"announcement:{ann['announcement_id']}",
-                        outcome="success",
-                    )
-                    st.rerun()
-
-        with col_ann_form:
-            if st.session_state.pop("portal_clear_notice_form", False):
-                for _k in ("adm_notice_title", "adm_notice_body"):
-                    st.session_state.pop(_k, None)
-            with st.form("admin_notice_form"):
-                render_eyebrow(t("admin.post_notice", locale=locale))
-                n_title = st.text_input(t("admin.notice_title", locale=locale), key="adm_notice_title")
-                n_cat = st.selectbox(
-                    t("admin.notice_category", locale=locale),
-                    options=["notice", "release", "maintenance"],
-                    format_func=lambda c: t(f"admin.cat_{c}", locale=locale),
-                    key="adm_notice_cat",
-                )
-                n_body = st.text_area(t("admin.notice_body", locale=locale), key="adm_notice_body")
-                n_groups = st.text_input(t("admin.notice_groups", locale=locale), value="SELECT_ALL_USERS", key="adm_notice_grps")
-                if st.form_submit_button(
-                    t("admin.publish_notice", locale=locale),
-                    type="primary",
-                    icon=material_icon("plus"),
-                ):
-                    if n_title.strip() and n_body.strip():
-                        created_ann = create_announcement(
-                            n_title.strip(),
-                            n_body.strip(),
-                            n_cat,
-                            [g.strip() for g in n_groups.split(",") if g.strip()] or ["SELECT_ALL_USERS"],
-                            user.email,
-                        )
-                        record_admin_audit(
-                            correlation_id=str(uuid.uuid4()),
-                            actor_email=user.email,
-                            actor_role=user.primary_admin_role,
-                            action="announcement_create",
-                            resource=f"announcement:{created_ann['announcement_id']}",
-                            outcome="success",
-                        )
-                        st.session_state["portal_clear_notice_form"] = True
-                        st.success(t("admin.notice_published", locale=locale))
-                        st.rerun()
+        _render_catalog_notices_tab(user, announcements, locale=locale)
 
 
 def render_admin(user: AuthenticatedUser, *, locale: str) -> None:

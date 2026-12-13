@@ -5,8 +5,8 @@
     "companion": "Data Dictionary",
     "dictionary_unavailable": "The Data Dictionary catalog is unavailable for this view.",
     "tagline": "Your single front door to business reports and trusted data.",
-    "footer_home": "Data Portal — Your organization's home for business reporting & trusted data definitions · Personalized for {department}",
-    "footer_signin": "Data Portal — Your organization's home for business reporting & trusted data definitions",
+    "footer_home": "{app_title} — Your organization's home for business reporting & trusted data definitions · Personalized for {department}",
+    "footer_signin": "{app_title} — Your organization's home for business reporting & trusted data definitions",
     "footer_companion": "Companion:"
   },
   "theme": {
@@ -25,7 +25,7 @@
     "admin": "Stewardship"
   },
   "auth": {
-    "eyebrow": "§ Enterprise Reporting & Data Portal",
+    "eyebrow": "§ Data Portal",
     "headline": "Your single front door to business reports and trusted data.",
     "subcopy": "Open your team's live Power BI dashboards, verify what every metric means in the Business Data Dictionary, and find the right numbers for your decisions — automatically tailored to your department.",
     "sign_in_eyebrow": "Sign in",
@@ -41,7 +41,7 @@
     "signin_failed": "Sign-in failed."
   },
   "overview": {
-    "eyebrow": "§ Enterprise Data Portal",
+    "eyebrow": "§ Data Portal",
     "headline": "Find the right report or metric definition.",
     "lead": "Welcome to Data Portal — your central hub connecting live Power BI dashboards with plain-language metric definitions from the Data Dictionary, personalized for your role.",
     "shelf_title": "My reference shelf",
@@ -136,6 +136,11 @@
     "dashboards_heading": "Power BI dashboards ({count})",
     "workspaces_heading": "Workspaces ({count})",
     "datasets_heading": "Verified dataset definitions via Data Dictionary ({count})",
+    "datasets_page": "Showing datasets {start}–{end} of {total}",
+    "datasets_previous": "Previous datasets",
+    "datasets_next": "Next datasets",
+    "matched_column": "Matching column · {name}",
+    "matched_glossary": "Matching glossary term · {name}",
     "datasets_caption": "Verified dataset definitions matching search query",
     "col_dataset": "Dataset",
     "col_description": "Description",
@@ -199,14 +204,47 @@
     "step_domain": "2. Business area (optional)",
     "step_question": "3. Describe your metric, report, or question",
     "question_placeholder": "e.g. Where can I verify grant awards, encumbrances, and budget periods?",
+    "placeholder": {
+      "kpi_dashboard": "e.g. Where can I view grant award budgets, encumbrances, and variance?",
+      "table_definition": "e.g. What does encumbrance or grant award status mean in the Finance schema?",
+      "lineage_trace": "e.g. Which Unity Catalog datasets feed the Grant Budget Variance report?",
+      "access_help": "e.g. Who grants access to HR workforce headcount and compensation reports?"
+    },
     "ask_button": "Find matching resources",
+    "submit": {
+      "kpi_dashboard": "Find matching reports",
+      "table_definition": "Find metric definitions",
+      "lineage_trace": "Trace data lineage",
+      "access_help": "Check access & stewards"
+    },
     "searching": "Searching...",
     "results_title": "Recommended path",
     "empty_results": "Submit a question on the left to receive tailored dashboard links, plain-language dataset definitions, and the responsible steward to contact.",
     "any_area": "Any area",
+    "context_area": "Area",
+    "reset_btn": "Reset",
     "matching_reports": "Matching Power BI reports ({count})",
     "verified_datasets": "Verified datasets ({count})",
     "data_stewards": "Data stewards",
+    "supporting_datasets_expander": "Supporting datasets & stewards ({count})",
+    "related_reports_expander": "Reports using these datasets & stewards ({count})",
+    "stewards_expander": "Responsible data stewards ({count})",
+    "granted_assets_expander": "Reports you can already open ({count})",
+    "lineage_heading": "Report-to-dataset lineage ({count})",
+    "lineage_feeds_from": "Feeds from {count} source dataset(s):",
+    "lineage_no_linked_tables": "No linked Unity Catalog tables are declared on this report yet.",
+    "lineage_extra_datasets": "Additional matching datasets ({count})",
+    "lineage_restricted_source": "Source table not included in your current Entra groups.",
+    "access_restricted_heading": "Restricted reports requiring access ({count})",
+    "access_granted_heading": "Accessible reports matching your query ({count})",
+    "access_granted_via": "Granted via: {groups}",
+    "access_stewards_heading": "Responsible data stewards ({count})",
+    "access_steward_assets": "Covers: {assets}",
+    "empty_matches_title": "No matching reports or datasets found.",
+    "empty_matches_hint": "Try broadening your question or use one of the recovery options below.",
+    "recovery_all_areas": "Search across all areas",
+    "recovery_open_search": "Open in Unified Search",
+    "recovery_access_help": "Check access & stewards",
     "failed": "Assistant lookup failed.",
     "intent": {
       "kpi_dashboard": {
@@ -231,6 +269,32 @@
       "2": "Active research projects and grant applications",
       "3": "Workforce headcount and compensation bands",
       "4": "Cloud resources and ETL pipeline schedules"
+    },
+    "examples": {
+      "kpi_dashboard": {
+        "1": "Grant awards, budget periods, and encumbrances",
+        "2": "Active research projects and grant applications",
+        "3": "Workforce headcount and compensation bands",
+        "4": "Cloud resources and ETL pipeline schedules"
+      },
+      "table_definition": {
+        "1": "Definition of grant_awards and encumbrances",
+        "2": "Column rules for research project applications",
+        "3": "Headcount FTE and salary compensation bands",
+        "4": "Cloud FinOps costs and ETL pipeline metrics"
+      },
+      "lineage_trace": {
+        "1": "Source tables for Grant Budget & Encumbrance Variance",
+        "2": "Datasets feeding research portfolio scorecards",
+        "3": "Lineage of HR workforce headcount metrics",
+        "4": "Upstream tables for IT cloud FinOps reports"
+      },
+      "access_help": {
+        "1": "Who grants access to Finance grant budgets",
+        "2": "How to request Research grant portfolio access",
+        "3": "Steward for HR workforce & compensation reports",
+        "4": "Access group for IT FinOps & ETL pipeline dashboards"
+      }
     }
   },
   "dialog": {
@@ -428,5 +492,18 @@
     "notices_section": "Catalog notices",
     "close_table_preview": "Close table preview",
     "close_access_request": "Close access request"
+  },
+  "api_ux": {
+    "available_badge": "API Available",
+    "deprecated_badge": "API Deprecated",
+    "freshness_caption": "Data freshness: {freshness}",
+    "schema_label": "Schema endpoint",
+    "request_btn": "Request API Publication",
+    "request_justification": "Business justification",
+    "request_placeholder": "Describe why an API endpoint is needed...",
+    "request_submit": "Submit API Request",
+    "request_too_short": "Justification must be at least 5 characters.",
+    "request_success": "Draft API request submitted for {dataset_id} (pending Steward approval).",
+    "request_error": "API request failed: {detail}"
   }
 }

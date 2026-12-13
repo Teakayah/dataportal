@@ -1,12 +1,12 @@
 {
   "app": {
-    "title": "Data Portal",
+    "title": "Portail de données",
     "badge": "Accueil",
-    "companion": "Data Dictionary",
+    "companion": "Dictionnaire de données",
     "dictionary_unavailable": "Le catalogue du dictionnaire de données est indisponible pour cette vue.",
     "tagline": "Votre porte d'entrée unique vers vos rapports et données de confiance.",
-    "footer_home": "Data Portal — L'espace central de votre organisation pour les rapports d'affaires et les définitions de données · Personnalisé pour {department}",
-    "footer_signin": "Data Portal — L'espace central de votre organisation pour les rapports d'affaires et les définitions de données",
+    "footer_home": "{app_title} — L'espace central de votre organisation pour les rapports d'affaires et les définitions de données · Personnalisé pour {department}",
+    "footer_signin": "{app_title} — L'espace central de votre organisation pour les rapports d'affaires et les définitions de données",
     "footer_companion": "Outil associé :"
   },
   "theme": {
@@ -25,7 +25,7 @@
     "admin": "Gouvernance"
   },
   "auth": {
-    "eyebrow": "§ Portail de rapports et de données",
+    "eyebrow": "§ Portail de données",
     "headline": "Votre porte d'entrée unique vers vos rapports et données de confiance.",
     "subcopy": "Ouvrez les tableaux de bord Power BI de votre équipe, vérifiez le sens de chaque indicateur dans le Dictionnaire de données et trouvez les bons chiffres — personnalisé selon votre département.",
     "sign_in_eyebrow": "Connexion",
@@ -41,9 +41,9 @@
     "signin_failed": "Échec de la connexion."
   },
   "overview": {
-    "eyebrow": "§ Portail de données d'entreprise",
+    "eyebrow": "§ Portail de données",
     "headline": "Trouvez le bon rapport ou la bonne définition.",
-    "lead": "Bienvenue sur Data Portal — votre espace central reliant les tableaux de bord Power BI aux définitions métier du Dictionnaire de données, personnalisé selon votre rôle.",
+    "lead": "Bienvenue sur le Portail de données — votre espace central reliant les tableaux de bord Power BI aux définitions métier du Dictionnaire de données, personnalisé selon votre rôle.",
     "shelf_title": "Mon étagère de référence",
     "search_placeholder": "Rechercher un rapport ou une définition",
     "recent_title": "Ouverts récemment",
@@ -51,7 +51,7 @@
     "no_featured": "Aucun tableau de bord vedette n’est disponible.",
     "no_recents": "Les rapports et jeux de données que vous ouvrez apparaîtront ici.",
     "announcements_title": "Nouveautés et avis",
-    "open_dictionary": "Ouvrir Data Dictionary",
+    "open_dictionary": "Ouvrir le Dictionnaire de données",
     "open_assistant": "Besoin d'aide ? Ouvrir le guide",
     "tables_granted": "jeux de données vérifiés",
     "popular_topics": "Sujets populaires :",
@@ -101,7 +101,7 @@
     }
   },
   "pillar": {
-    "section_eyebrow": "§ Comment fonctionne Data Portal",
+    "section_eyebrow": "§ Comment fonctionne le Portail de données",
     "section_title": "Tout pour travailler avec vos données en toute confiance",
     "1": {
       "title": "Tableaux de bord en direct",
@@ -135,7 +135,12 @@
     "results_live_many": "{count} résultats trouvés pour {query}",
     "dashboards_heading": "Tableaux de bord Power BI ({count})",
     "workspaces_heading": "Espaces de travail ({count})",
-    "datasets_heading": "Définitions de jeux de données vérifiées via Data Dictionary ({count})",
+    "datasets_heading": "Définitions de jeux de données vérifiées via le Dictionnaire de données ({count})",
+    "datasets_page": "Jeux de données {start} à {end} sur {total}",
+    "datasets_previous": "Jeux de données précédents",
+    "datasets_next": "Jeux de données suivants",
+    "matched_column": "Colonne correspondante · {name}",
+    "matched_glossary": "Terme du glossaire correspondant · {name}",
     "datasets_caption": "Définitions de jeux de données vérifiées correspondant à la recherche",
     "col_dataset": "Jeu de données",
     "col_description": "Description",
@@ -143,7 +148,7 @@
     "col_quality": "Qualité",
     "col_action": "Action",
     "definition_btn": "Définition",
-    "open_in_dictionary_aria": "Ouvrir {name} dans Data Dictionary ({opens})",
+    "open_in_dictionary_aria": "Ouvrir {name} dans le Dictionnaire de données ({opens})",
     "topic_grants": "Subventions",
     "topic_encumbrances": "Engagements",
     "topic_compensation": "Rémunération",
@@ -199,14 +204,47 @@
     "step_domain": "2. Domaine métier (facultatif)",
     "step_question": "3. Décrivez votre indicateur, rapport ou question",
     "question_placeholder": "ex. Où puis-je vérifier les subventions, engagements et périodes budgétaires ?",
+    "placeholder": {
+      "kpi_dashboard": "ex. Où consulter les budgets de subventions, engagements et écarts ?",
+      "table_definition": "ex. Que signifie un engagement ou un statut de subvention dans Finance ?",
+      "lineage_trace": "ex. Quels jeux Unity Catalog alimentent le rapport d'écarts budgétaires ?",
+      "access_help": "ex. Qui accorde l'accès aux rapports RH sur les effectifs et salaires ?"
+    },
     "ask_button": "Trouver les ressources",
+    "submit": {
+      "kpi_dashboard": "Trouver des rapports",
+      "table_definition": "Trouver des définitions",
+      "lineage_trace": "Tracer la provenance",
+      "access_help": "Vérifier accès et responsables"
+    },
     "searching": "Recherche en cours...",
     "results_title": "Parcours recommandé",
     "empty_results": "Soumettez une question à gauche pour recevoir les liens vers les tableaux de bord pertinents, les définitions en langage clair et le responsable à contacter.",
     "any_area": "Tous les domaines",
+    "context_area": "Domaine",
+    "reset_btn": "Réinitialiser",
     "matching_reports": "Rapports Power BI correspondants ({count})",
     "verified_datasets": "Jeux de données vérifiés ({count})",
     "data_stewards": "Responsables des données",
+    "supporting_datasets_expander": "Jeux de données et responsables associés ({count})",
+    "related_reports_expander": "Rapports utilisant ces jeux et responsables ({count})",
+    "stewards_expander": "Responsables des données ({count})",
+    "granted_assets_expander": "Rapports déjà accessibles ({count})",
+    "lineage_heading": "Lignée rapport → jeux de données ({count})",
+    "lineage_feeds_from": "Alimenté par {count} jeu(x) de données source(s) :",
+    "lineage_no_linked_tables": "Aucune table Unity Catalog liée n'est déclarée sur ce rapport.",
+    "lineage_extra_datasets": "Autres jeux de données correspondants ({count})",
+    "lineage_restricted_source": "Table source non incluse dans vos groupes Entra actuels.",
+    "access_restricted_heading": "Rapports restreints nécessitant un accès ({count})",
+    "access_granted_heading": "Rapports accessibles correspondants ({count})",
+    "access_granted_via": "Accès accordé via : {groups}",
+    "access_stewards_heading": "Responsables des données ({count})",
+    "access_steward_assets": "Couvre : {assets}",
+    "empty_matches_title": "Aucun rapport ni jeu de données correspondant.",
+    "empty_matches_hint": "Essayez d'élargir votre question ou utilisez l'une des options ci-dessous.",
+    "recovery_all_areas": "Chercher dans tous les domaines",
+    "recovery_open_search": "Ouvrir dans la recherche unifiée",
+    "recovery_access_help": "Vérifier accès et responsables",
     "failed": "La recherche assistée a échoué.",
     "intent": {
       "kpi_dashboard": {
@@ -231,6 +269,32 @@
       "2": "Projets de recherche actifs et demandes de subvention",
       "3": "Effectifs et échelles salariales",
       "4": "Ressources infonuagiques et calendriers ETL"
+    },
+    "examples": {
+      "kpi_dashboard": {
+        "1": "Subventions, périodes budgétaires et engagements",
+        "2": "Projets de recherche actifs et demandes de subvention",
+        "3": "Effectifs et échelles salariales",
+        "4": "Ressources infonuagiques et calendriers ETL"
+      },
+      "table_definition": {
+        "1": "Définition des subventions et engagements budgétaires",
+        "2": "Colonnes des projets de recherche et demandes",
+        "3": "Effectifs ETP et échelles salariales RH",
+        "4": "Coûts infonuagiques FinOps et métriques ETL"
+      },
+      "lineage_trace": {
+        "1": "Tables sources du rapport budgets et engagements de subventions",
+        "2": "Jeux alimentant les tableaux de recherche",
+        "3": "Provenance des indicateurs d'effectifs RH",
+        "4": "Tables sources des rapports FinOps TI"
+      },
+      "access_help": {
+        "1": "Qui accorde l'accès aux budgets Finance et subventions",
+        "2": "Comment demander l'accès au portefeuille Recherche",
+        "3": "Responsable des rapports effectifs et rémunération RH",
+        "4": "Groupe d'accès pour les tableaux FinOps TI et ETL"
+      }
     }
   },
   "dialog": {
@@ -243,7 +307,7 @@
     "col_field": "Champ",
     "col_format": "Format",
     "col_definition": "Définition",
-    "open_dictionary": "Ouvrir dans Data Dictionary",
+    "open_dictionary": "Ouvrir dans le Dictionnaire de données",
     "table_not_accessible": "Jeu de données inaccessible.",
     "access_eyebrow": "Demande d'accès à un espace ou rapport",
     "access_justification_label": "Justification métier pour le responsable des données",
@@ -407,7 +471,7 @@
     "search_overview_label": "Rechercher un tableau de bord, un espace, un jeu de données ou un indicateur",
     "search_scope": "Filtrer les résultats par type de ressource",
     "filter_by_domain": "Filtrer par domaine métier",
-    "loading_portal": "Chargement de Data Portal...",
+    "loading_portal": "Chargement du Portail de données...",
     "reference_shelf": "Étagère de référence et accès rapides",
     "recommended_path": "Ressources recommandées",
     "intent_group": "Type de besoin",
@@ -428,5 +492,18 @@
     "notices_section": "Avis du catalogue",
     "close_table_preview": "Fermer l'aperçu du jeu de données",
     "close_access_request": "Fermer la demande d'accès"
+  },
+  "api_ux": {
+    "available_badge": "API Disponible",
+    "deprecated_badge": "API Dépréciée",
+    "freshness_caption": "Fraîcheur des données : {freshness}",
+    "schema_label": "Point d'accès schéma",
+    "request_btn": "Demander la publication API",
+    "request_justification": "Justification métier",
+    "request_placeholder": "Décrivez le besoin d'API gouvernée...",
+    "request_submit": "Soumettre la demande API",
+    "request_too_short": "La justification doit contenir au moins 5 caractères.",
+    "request_success": "Demande API créée pour {dataset_id} (en attente d'approbation).",
+    "request_error": "Échec de la demande API : {detail}"
   }
 }

@@ -4,12 +4,13 @@ from __future__ import annotations
 import hmac
 import logging
 import secrets
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from platform_core.auth import AuthError, RedisMSALSessionManager, sanitize_return_to
+from platform_core.middleware import set_theme_cookie as _set_theme_cookie
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -33,7 +34,7 @@ from src.config import (
     get_tenant_id,
     is_mock_auth_enabled,
 )
-from src.db import get_runtime
+from src.db import get_runtime, get_user_theme_mode, set_user_theme_mode
 from src.models import MockLoginRequest, MockPersona, UserProfile
 from src.platform_auth import browser_auth
 from src.services import demo_handoff, session_store
@@ -52,6 +53,11 @@ class DemoHandoffCode(BaseModel):
 
 class DemoSession(BaseModel):
     session: str = Field(pattern=r"^demo-session-[A-Za-z0-9_-]{43}$")
+
+
+class DemoSessionTheme(BaseModel):
+    session: str = Field(pattern=r"^demo-session-[A-Za-z0-9_-]{43}$")
+    theme_mode: Literal["system", "light", "dark"]
 
 
 def _msal_session_manager() -> Optional[RedisMSALSessionManager]:
@@ -293,6 +299,10 @@ async def mock_login(payload: MockLoginRequest, request: Request, response: Resp
             ttl_seconds=3600,
         )
         _issue_session_cookies(response, session_id, max_age=3600)
+    if not request.cookies.get("platform_theme_mode"):
+        saved_theme = get_user_theme_mode(user.oid)
+        if saved_theme in ("light", "dark"):
+            _set_theme_cookie(response, saved_theme)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -306,17 +316,36 @@ async def demo_browser_login(
     persona: str = Form(),
     open_dictionary: str = Form(""),
     table: str = Form("", max_length=255),
+    theme: str = Form(""),
 ):
     """Sign in through Portal's Streamlit form and optionally resume a Dictionary link."""
     if not demo_handoff.get_handoff_secret():
         raise HTTPException(status_code=404)
     if request.headers.get("origin") not in get_allowed_origins():
         raise HTTPException(status_code=403, detail="Invalid sign-in origin.")
+    clean_persona = persona.strip().lower()
+    clean_theme = theme.strip().lower()
+    if clean_theme not in {"system", "light", "dark"}:
+        clean_theme = ""
+    cookie_theme = (request.cookies.get("platform_theme_mode") or "").strip().lower()
+    saved_theme = get_user_theme_mode(f"mock-oid-{clean_persona}") or ""
+    effective_theme = (
+        (saved_theme if saved_theme in ("system", "light", "dark") else "")
+        or clean_theme
+        or (cookie_theme if cookie_theme in ("system", "light", "dark") else "")
+    )
     target = "/"
     if open_dictionary == "1":
-        target = f"{demo_handoff.HANDOFF_PATH}?{urlencode({'table': table})}"
+        handoff_params = {"table": table}
+        if effective_theme:
+            handoff_params["theme"] = effective_theme
+        target = f"{demo_handoff.HANDOFF_PATH}?{urlencode(handoff_params)}"
     response = RedirectResponse(target, status_code=303, headers=_HANDOFF_HEADERS)
     await mock_login(MockLoginRequest(persona=persona), request, response)
+    if clean_theme and not saved_theme:
+        set_user_theme_mode(f"mock-oid-{clean_persona}", clean_theme)
+    if effective_theme:
+        _set_theme_cookie(response, effective_theme)
     return response
 
 
@@ -361,7 +390,7 @@ async def logout(request: Request, response: Response):
 
 
 @router.get("/demo-handoff")
-async def start_demo_handoff(request: Request, table: str = ""):
+async def start_demo_handoff(request: Request, table: str = "", theme: str = ""):
     """Redirect a signed-in demo user to Dictionary with a one-time code."""
     if not is_mock_auth_enabled() or not demo_handoff.get_handoff_secret():
         raise HTTPException(status_code=404)
@@ -377,8 +406,22 @@ async def start_demo_handoff(request: Request, table: str = ""):
         raise HTTPException(status_code=400, detail="Invalid table identifier")
     session = request.cookies.get("dd_portal_session", "")
     code = demo_handoff.issue(persona, table, session if session.startswith(demo_handoff.SESSION_PREFIX) else "")
-    query = urlencode({"demo_handoff": code})
-    return RedirectResponse(f"{get_dd_app_url()}/?{query}", status_code=303, headers=_HANDOFF_HEADERS)
+    params = {"demo_handoff": code}
+    explicit_theme = theme.strip().lower()
+    cookie_theme = (request.cookies.get("platform_theme_mode") or "").strip().lower()
+    saved_theme = (get_user_theme_mode(user.oid) or "").strip().lower() if user else ""
+    resolved_theme = (
+        (saved_theme if saved_theme in ("system", "light", "dark") else "")
+        or (explicit_theme if explicit_theme in ("system", "light", "dark") else "")
+        or (cookie_theme if cookie_theme in ("system", "light", "dark") else "")
+    )
+    if resolved_theme:
+        params["theme"] = resolved_theme
+    query = urlencode(params)
+    redirect_resp = RedirectResponse(f"{get_dd_app_url()}/?{query}", status_code=303, headers=_HANDOFF_HEADERS)
+    if resolved_theme in ("system", "light", "dark"):
+        _set_theme_cookie(redirect_resp, resolved_theme)
+    return redirect_resp
 
 
 @router.post("/demo-handoff/redeem")
@@ -395,7 +438,11 @@ async def redeem_demo_handoff(
         raise HTTPException(status_code=401, detail="Invalid or expired demo sign-in code")
     persona, table, session = record
     response.headers.update(_HANDOFF_HEADERS)
-    return {"persona": persona, "table": table, "session": session}
+    result = {"persona": persona, "table": table, "session": session}
+    saved_theme = get_user_theme_mode(f"mock-oid-{persona}")
+    if saved_theme in ("system", "light", "dark"):
+        result["theme_mode"] = saved_theme
+    return result
 
 
 @router.post("/demo-session")
@@ -408,7 +455,30 @@ async def validate_demo_session(payload: DemoSession, response: Response, x_demo
     if not persona:
         raise HTTPException(status_code=401, detail="Expired demo session")
     response.headers.update(_HANDOFF_HEADERS)
-    return {"persona": persona}
+    result = {"persona": persona}
+    saved_theme = get_user_theme_mode(f"mock-oid-{persona}")
+    if saved_theme in ("system", "light", "dark"):
+        result["theme_mode"] = saved_theme
+    return result
+
+
+@router.post("/demo-session/theme")
+async def update_demo_session_theme(
+    payload: DemoSessionTheme,
+    response: Response,
+    x_demo_handoff_key: str = Header(default=""),
+):
+    """Persist a Dictionary theme preference change onto the active Portal demo user."""
+    if not is_mock_auth_enabled() or not demo_handoff.get_handoff_secret():
+        raise HTTPException(status_code=404)
+    if not demo_handoff.trusted_client(x_demo_handoff_key):
+        raise HTTPException(status_code=401)
+    persona = demo_handoff.session_persona(payload.session)
+    if not persona:
+        raise HTTPException(status_code=401, detail="Expired demo session")
+    mode = set_user_theme_mode(f"mock-oid-{persona}", payload.theme_mode)
+    response.headers.update(_HANDOFF_HEADERS)
+    return {"theme_mode": mode}
 
 
 @router.post("/demo-session/logout")

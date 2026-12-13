@@ -224,6 +224,8 @@ class UnifiedSearchResponse(BaseModel):
     dashboards: list[DashboardOut] = Field(default_factory=list)
     tables: list[DictionaryTableSummary] = Field(default_factory=list)
     total_count: int = 0
+    dataset_total_count: int = 0
+    dictionary_catalog_available: bool = True
 
 
 class AssistantQueryRequest(BaseModel):
@@ -235,6 +237,7 @@ class AssistantQueryRequest(BaseModel):
     )
     domain: Optional[str] = Field(None, max_length=100)
     question: str = Field(..., min_length=2, max_length=500)
+    locale: str = Field("en", pattern="^(en|fr)$")
 
 
 class StewardRecommendation(BaseModel):
@@ -250,6 +253,7 @@ class AssistantResponse(BaseModel):
 
     intent: str
     question: str
+    domain: Optional[str] = None
     summary: str
     recommended_action: str
     dashboards: list[DashboardOut] = Field(default_factory=list)

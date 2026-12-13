@@ -45,8 +45,8 @@ src/
   sync_worker.py           # Singleton PlatformSyncWorker CLI entrypoint
   models.py                # Pydantic schemas
   routers/                 # /api/v1/{auth,brand,portal,admin} & /health
-  services/                # admin_audit, analytics, assistant, branding, dd_client, pbi_sync, session_store
-  ui/                      # Streamlit UI modules (chrome, i18n, state, overview, workspaces, search, assistant, admin)
+  services/                # admin_audit, analytics, assistant, branding, dd_client, demo_handoff, pbi_sync, session_store, table_api_client (delegates to platform_core.table_api_client)
+  ui/                      # Streamlit UI modules (chrome, i18n, state, overview, workspaces, search, assistant, assistant_results, cards, dialogs, admin)
 locale/{en,fr}.json        # Bilingual catalog (100% key + placeholder parity)
 charts/data-portal/        # platform-app Helm wrapper chart + strict values.schema.json
 scripts/configure_env.py   # YAML -> .env and platform-app Helm values generator

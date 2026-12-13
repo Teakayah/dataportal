@@ -1,10 +1,11 @@
-"""Guided Helper view ('Where do I find X?'): 2x2 intent cards + area pills + question -> recommendations."""
+"""Guided Helper view ('Where do I find X?'): goal-driven prompt and results orchestration."""
 from __future__ import annotations
+
+from typing import Any
 
 import streamlit as st
 from platform_ui.components import (
-    render_editorial_card_body,
-    render_eyebrow,
+    render_badge_row,
     render_notice_strip,
     render_section_header,
     render_selector_grid,
@@ -15,9 +16,15 @@ from platform_ui.icons import material_icon
 from src.auth import AuthenticatedUser
 from src.platform_auth import dictionary_access_token
 from src.services.assistant import answer_where_to_find
-from src.services.demo_handoff import dictionary_table_link
-from src.ui.i18n import format_domain, format_number_locale, format_table_title, t
-from src.ui.state import log_ui_event, run_async, tracked_asset_url
+from src.ui.assistant_results import (
+    render_access_results,
+    render_definition_results,
+    render_kpi_results,
+    render_lineage_results,
+    render_zero_match_recovery,
+)
+from src.ui.i18n import format_domain, t
+from src.ui.state import log_ui_event, run_async
 
 _INTENTS = (
     ("kpi_dashboard", "barChart"),
@@ -26,21 +33,113 @@ _INTENTS = (
     ("access_help", "shield"),
 )
 _DOMAINS = ("", "Enterprise", "Finance", "Research", "HR", "IT")
-_EXAMPLE_KEYS = (
-    "assistant.example.1",
-    "assistant.example.2",
-    "assistant.example.3",
-    "assistant.example.4",
+_EXAMPLE_SLOTS = (
+    ("1", "Finance"),
+    ("2", "Research"),
+    ("3", "HR"),
+    ("4", "IT"),
 )
+
+_RESULT_RENDERERS = {
+    "kpi_dashboard": render_kpi_results,
+    "table_definition": render_definition_results,
+    "lineage_trace": render_lineage_results,
+    "access_help": render_access_results,
+}
 
 
 def _set_example_question(example_text: str) -> None:
     st.session_state["portal_pending_assistant_question"] = example_text
     st.session_state["portal_assistant_question"] = example_text
+    st.session_state["portal_assistant_autorun"] = True
+
+
+def _run_assistant_lookup(
+    user: AuthenticatedUser,
+    *,
+    intent: str,
+    question: str,
+    domain: str,
+    locale: str,
+) -> dict[str, Any]:
+    with st.spinner(t("assistant.searching", locale=locale)):
+        result = run_async(
+            answer_where_to_find(
+                intent=intent,
+                question=question.strip(),
+                effective_groups=user.effective_groups,
+                domain=domain or None,
+                bearer_token=run_async(dictionary_access_token(user)),
+                is_simulating=user.is_simulating,
+                locale=locale,
+            )
+        )
+    st.session_state["portal_assistant_result"] = result
+    log_ui_event(
+        user,
+        "assistant_query",
+        query_text=question.strip(),
+        results_count=len(result["dashboards"]) + len(result["tables"]),
+    )
+    return result
+
+
+def _ordered_examples(intent: str, domain: str, *, locale: str) -> list[str]:
+    ordered = sorted(
+        _EXAMPLE_SLOTS,
+        key=lambda item: (0 if domain and item[1].lower() == domain.lower() else 1, int(item[0])),
+    )
+    return [t(f"assistant.examples.{intent}.{slot}", locale=locale) for slot, _ in ordered]
+
+
+def _render_results_pane(user: AuthenticatedUser, cur_intent: str, *, locale: str) -> None:
+    res = st.session_state.get("portal_assistant_result")
+    if not res:
+        st.subheader(t("assistant.results_title", locale=locale), anchor=False)
+        st.info(t("assistant.empty_results", locale=locale))
+        return
+
+    hdr_col, reset_col = st.columns([5, 1], vertical_alignment="center")
+    with hdr_col:
+        st.subheader(t("assistant.results_title", locale=locale), anchor=False)
+    with reset_col:
+        if st.button(t("assistant.reset_btn", locale=locale), key="assistant_clear_btn"):
+            st.session_state.pop("portal_assistant_result", None)
+            st.session_state.pop("portal_assistant_autorun", None)
+            st.session_state["portal_assistant_question"] = ""
+            st.session_state["portal_pending_assistant_question"] = ""
+            st.rerun()
+
+    res_intent = str(res.get("intent") or cur_intent)
+    res_dom = str(res.get("domain") or "")
+    render_badge_row(
+        [
+            {
+                "label": t(f"assistant.intent.{res_intent}.label", locale=locale),
+                "variant": "accent",
+                "icon": dict(_INTENTS).get(res_intent, "compass"),
+            },
+            {
+                "label": (
+                    f"{t('assistant.context_area', locale=locale)}: "
+                    + (format_domain(res_dom, locale=locale) if res_dom else t("assistant.any_area", locale=locale))
+                ),
+                "variant": "info",
+            },
+        ]
+    )
+    render_notice_strip(res["summary"], title=res["recommended_action"], icon="compass")
+
+    if not (res["dashboards"] or res["tables"] or res["stewards"]):
+        render_zero_match_recovery(res, locale=locale)
+        return
+
+    renderer = _RESULT_RENDERERS.get(res_intent, render_kpi_results)
+    renderer(user, res, locale=locale)
 
 
 def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
-    """Render Guided Helper view with rich intent cards, area pills, examples, and in-place modal links."""
+    """Render Guided Helper view with goal-adapted prompts, auto-refresh, and intent-specific results."""
     with st.container(key="portal_assistant_header"):
         render_section_header(
             t("assistant.title", locale=locale),
@@ -75,6 +174,8 @@ def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
             )
             if picked_intent is not None:
                 st.session_state["portal_assistant_intent"] = picked_intent
+                if len(str(st.session_state.get("portal_assistant_question", "")).strip()) >= 2:
+                    st.session_state["portal_assistant_autorun"] = True
                 st.rerun()
             st.caption(t(f"assistant.intent.{cur_intent}.desc", locale=locale))
 
@@ -100,6 +201,8 @@ def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
             )
             if picked_dom is not None:
                 st.session_state["portal_assistant_domain"] = picked_dom
+                if len(str(st.session_state.get("portal_assistant_question", "")).strip()) >= 2:
+                    st.session_state["portal_assistant_autorun"] = True
                 st.rerun()
 
             pending_q = st.session_state.pop("portal_pending_assistant_question", None)
@@ -109,16 +212,17 @@ def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
             elif "assistant_question_input" not in st.session_state:
                 st.session_state["assistant_question_input"] = str(st.session_state.get("portal_assistant_question", ""))
 
+            placeholder = t(f"assistant.placeholder.{cur_intent}", locale=locale)
             question = st.text_area(
                 t("assistant.step_question", locale=locale),
-                placeholder=t("assistant.question_placeholder", locale=locale),
+                placeholder=placeholder,
                 height=68,
                 key="assistant_question_input",
             )
             st.session_state["portal_assistant_question"] = question
 
             render_suggestion_chips(
-                [t(key, locale=locale) for key in _EXAMPLE_KEYS],
+                _ordered_examples(cur_intent, cur_dom, locale=locale),
                 key_prefix="assistant_example_",
                 columns=2,
                 icon="tag",
@@ -127,136 +231,32 @@ def render_assistant(user: AuthenticatedUser, *, locale: str) -> None:
                 container_key="portal_example_chips",
             )
 
+            autorun = bool(st.session_state.pop("portal_assistant_autorun", False))
             if st.button(
-                t("assistant.ask_button", locale=locale),
+                t(f"assistant.submit.{cur_intent}", locale=locale),
                 key="assistant_submit_btn",
                 type="primary",
                 icon=material_icon("compass"),
                 width="stretch",
             ):
                 if len(question.strip()) < 2:
-                    st.warning(t("assistant.question_placeholder", locale=locale))
+                    st.warning(placeholder)
                 else:
-                    result = run_async(
-                        answer_where_to_find(
-                            intent=cur_intent,
-                            question=question.strip(),
-                            effective_groups=user.effective_groups,
-                            domain=cur_dom or None,
-                            bearer_token=run_async(dictionary_access_token(user)),
-                            is_simulating=user.is_simulating,
-                        )
-                    )
-                    st.session_state["portal_assistant_result"] = result
-                    log_ui_event(
+                    _run_assistant_lookup(
                         user,
-                        "assistant_query",
-                        query_text=question.strip(),
-                        results_count=len(result["dashboards"]) + len(result["tables"]),
+                        intent=cur_intent,
+                        question=question,
+                        domain=cur_dom,
+                        locale=locale,
                     )
+            elif autorun and len(question.strip()) >= 2:
+                _run_assistant_lookup(
+                    user,
+                    intent=cur_intent,
+                    question=question,
+                    domain=cur_dom,
+                    locale=locale,
+                )
 
         with right, st.container(key="portal_assistant_results"):
-            st.subheader(t("assistant.results_title", locale=locale), anchor=False)
-            res = st.session_state.get("portal_assistant_result")
-            if not res:
-                st.info(t("assistant.empty_results", locale=locale))
-                return
-
-            render_notice_strip(res["summary"], title=res["recommended_action"], icon="compass")
-
-            if res["dashboards"]:
-                render_eyebrow(
-                    t(
-                        "assistant.matching_reports",
-                        locale=locale,
-                        count=format_number_locale(len(res["dashboards"]), locale=locale),
-                    )
-                )
-                for db in res["dashboards"]:
-                    db_id = db["dashboard_id"]
-                    with st.container(key=f"portal_card_asst_db_{db_id}"):
-                        render_editorial_card_body(
-                            eyebrow=format_domain(db["domain"], locale=locale),
-                            title=db["name"],
-                            description=db["description"],
-                            badge=(
-                                t("workspaces.granted" if db["has_access"] else "workspaces.restricted", locale=locale),
-                                "granted" if db["has_access"] else "restricted",
-                                "check" if db["has_access"] else "lock",
-                            ),
-                        )
-                        tracked_db = tracked_asset_url(
-                            "dashboard",
-                            db_id,
-                            db.get("embed_or_deep_url"),
-                            is_simulating=user.is_simulating,
-                        )
-                        if db["has_access"] and tracked_db:
-                            st.link_button(
-                                t("workspaces.open_pbi", locale=locale),
-                                tracked_db,
-                                type="primary",
-                                icon=material_icon("external"),
-                            )
-                        else:
-                            if st.button(
-                                t("workspaces.request_access", locale=locale),
-                                key=f"asst_req_{db_id}",
-                                type="primary",
-                                icon=material_icon("lock"),
-                            ):
-                                st.session_state["portal_selected_table"] = None
-                                st.session_state["portal_access_target"] = {
-                                    "asset_type": "dashboard",
-                                    "asset_id": db_id,
-                                    "name": db["name"],
-                                }
-                                st.rerun()
-
-            if res["tables"]:
-                render_eyebrow(
-                    t(
-                        "assistant.verified_datasets",
-                        locale=locale,
-                        count=format_number_locale(len(res["tables"]), locale=locale),
-                    )
-                )
-                for tb in res["tables"]:
-                    full_name = tb["full_name"]
-                    with st.container(key=f"portal_card_asst_tbl_{full_name}"):
-                        render_editorial_card_body(
-                            eyebrow=format_domain(str(tb.get("domain") or "Data Dictionary"), locale=locale),
-                            title=format_table_title(full_name),
-                            description=tb.get("table_description") or "—",
-                            meta_lines=[full_name],
-                        )
-                        with st.container(horizontal=True, gap="small"):
-                            if st.button(
-                                t("search.definition_btn", locale=locale),
-                                key=f"asst_tbl_{full_name}",
-                                icon=material_icon("book"),
-                            ):
-                                st.session_state["portal_access_target"] = None
-                                st.session_state["portal_selected_table"] = full_name
-                                st.session_state["portal_last_logged_table"] = None
-                                st.rerun()
-                            tracked_tbl = tracked_asset_url(
-                                "table",
-                                full_name,
-                                dictionary_table_link(full_name, is_simulating=user.is_simulating),
-                                is_simulating=user.is_simulating,
-                            )
-                            if tracked_tbl:
-                                st.link_button(
-                                    t("overview.open_dictionary", locale=locale),
-                                    tracked_tbl,
-                                    icon=material_icon("external"),
-                                )
-
-            if res["stewards"]:
-                render_eyebrow(t("assistant.data_stewards", locale=locale))
-                for stw in res["stewards"]:
-                    dom = format_domain(stw["domain"], locale=locale)
-                    email = stw["steward_email"]
-                    assets = ", ".join(stw["asset_names"])
-                    st.markdown(f"- **{dom}**: [`{email}`](mailto:{email}) — {assets}")
+            _render_results_pane(user, cur_intent, locale=locale)

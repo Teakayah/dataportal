@@ -59,14 +59,14 @@ def test_search_gaps_group_queries_and_count_successes_in_the_selected_window(cl
 
 def test_unavailable_dictionary_is_not_counted_as_a_failed_search(client, monkeypatch):
     async def unavailable(*_args, **kwargs):
-        assert kwargs["report_unavailable"]
         return None
 
-    monkeypatch.setattr("src.routers.portal.search_tables", unavailable)
+    monkeypatch.setattr("src.routers.portal.search_table_page", unavailable)
     before = get_utilization_insights()["summary"]["total_searches"]
     response = client.get("/api/v1/portal/search?q=missing", headers={"Authorization": "Bearer mock-finance"})
     assert response.status_code == 200
     assert response.json()["total_count"] == 0
+    assert response.json()["dictionary_catalog_available"] is False
     assert get_utilization_insights()["summary"]["total_searches"] == before
 
 

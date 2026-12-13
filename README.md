@@ -89,6 +89,12 @@ python -m src.sync_worker
 
 ---
 
+## Optional Discovery-to-API Self-Service (`TABLE_DATA_API_URL`)
+
+Set `TABLE_DATA_API_URL` (and optionally `TABLE_DATA_API_MOCK_TOKEN` in development) to enable **API Available** badges in Guided Helper table cards (`src/ui/assistant_results.py`, `src/ui/cards.py`), quickstart `curl`/`Python`/`/schema` snippet drawers, and the self-service **Request API Publication** workflow (`POST /api/v1/tables/publication-requests`) inside table definition dialogs (`src/ui/dialogs.py`). Calls delegate through `src/services/table_api_client.py` → `platform_core.table_api_client` with a 60 s in-memory TTL cache keyed by `(base_url, sha256(bearer_token))` and forward the signed-in caller's bearer token (`table_api_access_token(user)`). Unset leaves Data Portal's catalog UI cleanly unchanged.
+
+---
+
 ## Running Tests
 
 ```bash

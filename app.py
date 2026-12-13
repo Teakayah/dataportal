@@ -5,7 +5,7 @@ from pathlib import Path
 
 import streamlit as st
 from platform_ui.components import render_notice_strip
-from platform_ui.icons import FAVICON_PATH
+from platform_ui.icons import get_favicon_data_uri
 from platform_ui.state import hydrate_query_params
 from platform_ui.theme import get_cached_brand_client, inject_theme_css
 
@@ -56,10 +56,9 @@ def _hydrate_tab_from_query_params() -> None:
 
 def main() -> None:
     """Render the Data Portal Streamlit application."""
-    icon_arg = str(FAVICON_PATH) if FAVICON_PATH.exists() else None
     st.set_page_config(
         page_title="Data Portal",
-        page_icon=icon_arg,
+        page_icon=get_favicon_data_uri(),
         layout="wide",
         initial_sidebar_state="collapsed",
     )
@@ -80,7 +79,7 @@ def main() -> None:
 
     if user is None:
         render_portal_signin(brand_profile=brand_profile, locale=locale)
-        render_portal_footer(None, locale=locale)
+        render_portal_footer(None, locale=locale, brand_profile=brand_profile)
         flush_toast()
         return
 
@@ -104,7 +103,7 @@ def main() -> None:
     else:
         render_overview(user, locale=locale)
 
-    render_portal_footer(user, locale=locale)
+    render_portal_footer(user, locale=locale, brand_profile=brand_profile)
     flush_toast()
 
 
