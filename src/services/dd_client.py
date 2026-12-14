@@ -1,8 +1,11 @@
 """Companion Data Dictionary client (``dd-api`` HTTP with RO DuckDB and demo fallbacks)."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -17,6 +20,48 @@ from src.services.demo_handoff import dictionary_table_link
 
 logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_DD_CACHE_LOCK = threading.Lock()
+_DD_API_CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
+_DD_CACHE_TTL_S = 30.0
+_MAX_DD_CACHE_ENTRIES = 128
+
+
+def clear_dd_cache() -> None:
+    """Clear the bounded ``dd-api`` HTTP read cache."""
+    with _DD_CACHE_LOCK:
+        _DD_API_CACHE.clear()
+
+
+def _dd_cache_get(key: tuple[Any, ...]) -> Any:
+    now = time.monotonic()
+    with _DD_CACHE_LOCK:
+        entry = _DD_API_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, payload = entry
+        if now < expires_at:
+            return payload
+        _DD_API_CACHE.pop(key, None)
+    return None
+
+
+def _dd_cache_set(key: tuple[Any, ...], payload: Any, ttl_seconds: float = _DD_CACHE_TTL_S) -> None:
+    if ttl_seconds <= 0:
+        return
+    now = time.monotonic()
+    with _DD_CACHE_LOCK:
+        expired = [k for k, (exp, _) in _DD_API_CACHE.items() if now >= exp]
+        for k in expired:
+            _DD_API_CACHE.pop(k, None)
+        _DD_API_CACHE.pop(key, None)
+        while len(_DD_API_CACHE) >= _MAX_DD_CACHE_ENTRIES:
+            oldest = next(iter(_DD_API_CACHE))
+            _DD_API_CACHE.pop(oldest, None)
+        _DD_API_CACHE[key] = (now + ttl_seconds, payload)
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def is_valid_table_segment(segment: str) -> bool:
@@ -178,6 +223,9 @@ async def list_authorized_tables(
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
+        ck = ("list", dd_api, _token_hash(bearer_token))
+        if (cached := _dd_cache_get(ck)) is not None:
+            return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in cached]
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
@@ -186,11 +234,15 @@ async def list_authorized_tables(
                 )
                 if resp.status_code == 200:
                     data = resp.json()
+                    normalized: list[dict[str, Any]] = []
                     for row in data:
-                        row["domain"] = row.get("domain") or str(row.get("schema_name") or "").title()
-                        row["steward_email"] = row.get("steward_email")
-                        row["is_pinned"] = row.get("full_name", "") in pinned
-                    return data
+                        normalized.append({
+                            **row,
+                            "domain": row.get("domain") or str(row.get("schema_name") or "").title(),
+                            "steward_email": row.get("steward_email"),
+                        })
+                    _dd_cache_set(ck, normalized)
+                    return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in normalized]
                 if resp.status_code in (401, 403):
                     return None
         except Exception as exc:
@@ -221,6 +273,13 @@ async def search_table_page(
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
+        ck = ("search", dd_api, _token_hash(bearer_token), query, int(offset), int(limit))
+        if (cached := _dd_cache_get(ck)) is not None:
+            cached_rows, cached_total = cached
+            return DatasetPage(
+                [{**row, "is_pinned": row["full_name"] in pinned} for row in cached_rows],
+                cached_total,
+            )
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
@@ -243,9 +302,13 @@ async def search_table_page(
                         "table_name": result.get("table_name") or table,
                         "table_description": result.get("table_description") or "",
                         "domain": result.get("domain") or schema.title(),
-                        "is_pinned": full_name in pinned,
                     })
-                return DatasetPage(rows, int(page["total_count"]))
+                total_count = int(page["total_count"])
+                _dd_cache_set(ck, (rows, total_count))
+                return DatasetPage(
+                    [{**row, "is_pinned": row["full_name"] in pinned} for row in rows],
+                    total_count,
+                )
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             logger.debug("Dictionary dataset search unavailable (%s).", type(exc).__name__)
 
@@ -285,6 +348,9 @@ async def get_table_detail(
     dd_link = dictionary_table_link(full_name, is_simulating=is_simulating)
 
     if dd_api and bearer_token and not is_simulating:
+        ck = ("detail", dd_api, _token_hash(bearer_token), full_name)
+        if (cached := _dd_cache_get(ck)) is not None:
+            return {**cached, "dd_app_link": dd_link}
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 c_seg, s_seg, t_seg = (quote(p, safe="") for p in parts)
@@ -294,7 +360,7 @@ async def get_table_detail(
                 )
                 if resp.status_code == 200:
                     payload = resp.json()
-                    return {
+                    detail_data = {
                         "full_name": payload["full_name"],
                         "description": payload.get("description"),
                         "steward_email": payload.get("steward_email"),
@@ -304,6 +370,8 @@ async def get_table_detail(
                         "columns": payload.get("columns", []),
                         "dd_app_link": dd_link,
                     }
+                    _dd_cache_set(ck, detail_data)
+                    return dict(detail_data)
                 if resp.status_code in (401, 403, 404):
                     return None
         except Exception as exc:

@@ -470,14 +470,16 @@ def render_overview(user: AuthenticatedUser, *, locale: str) -> None:
 
     workspaces = list_authorized_workspaces(groups, include_discoverable=False, pinned_ids=pinned["workspace"])
     dashboards = list_authorized_dashboards(groups, include_discoverable=False, pinned_ids=pinned["dashboard"])
-    tables = run_async(
-        list_authorized_tables(
+    async def _load_tables():
+        tok = await dictionary_access_token(user)
+        return await list_authorized_tables(
             groups,
-            bearer_token=run_async(dictionary_access_token(user)),
+            bearer_token=tok,
             is_simulating=user.is_simulating,
             pinned_ids=pinned["table"],
         )
-    )
+
+    tables = run_async(_load_tables())
     table_map = {table["full_name"]: table for table in tables or []}
     visible_workspaces = {ws["workspace_id"]: ws for ws in workspaces if ws["has_access"]}
     visible_dashboards = {dash["dashboard_id"]: dash for dash in dashboards if dash["has_access"]}

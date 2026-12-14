@@ -7,7 +7,7 @@ import streamlit as st
 from platform_ui.components import render_notice_strip
 from platform_ui.icons import get_favicon_data_uri
 from platform_ui.state import hydrate_query_params
-from platform_ui.theme import get_cached_brand_client, inject_theme_css
+from platform_ui.theme import get_cached_brand_client, get_theme_mode, inject_theme_css
 
 from src.config import get_portal_api_url
 from src.services.branding import get_active_brand_profile
@@ -69,13 +69,15 @@ def main() -> None:
     locale = get_locale()
     brand_profile = _load_active_brand()
     prefs = get_theme_preferences_for_user(user)
+    theme_mode = get_theme_mode(brand_profile.get("default_theme_mode", "system"), preferences=prefs)
     inject_theme_css(
         brand_profile,
+        theme_mode=theme_mode,
         theme_preferences=prefs,
         app_stylesheet=Path(__file__).parent / "src" / "ui" / "editorial.css",
     )
 
-    render_portal_header(user, brand_profile)
+    render_portal_header(user, brand_profile, theme_mode=theme_mode)
 
     if user is None:
         render_portal_signin(brand_profile=brand_profile, locale=locale)

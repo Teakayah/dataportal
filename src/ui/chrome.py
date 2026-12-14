@@ -49,6 +49,8 @@ _NAV_ICONS = {
 def render_portal_header(
     user: Optional[AuthenticatedUser],
     brand_profile: dict[str, Any],
+    *,
+    theme_mode: str | None = None,
 ) -> dict[str, Any]:
     """Render shared ``platform_ui`` editorial header preserving active state on toggles."""
     locale = get_locale()
@@ -68,7 +70,7 @@ def render_portal_header(
 
     active_tab = str(st.session_state.get("portal_tab", "overview"))
     prefs = get_theme_preferences_for_user(user)
-    prev_theme = get_theme_mode(brand_profile.get("default_theme_mode", "system"), preferences=prefs)
+    prev_theme = theme_mode or get_theme_mode(brand_profile.get("default_theme_mode", "system"), preferences=prefs)
 
     def _on_tab(tab_id: str) -> None:
         st.session_state["portal_tab"] = tab_id

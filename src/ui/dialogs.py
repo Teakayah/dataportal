@@ -48,7 +48,11 @@ def _render_table_api_drawer(
     if not full_name:
         return
     base_url = get_table_api_base_url()
-    published = fetch_authorized_published_apis(bearer_token=bearer_token, base_url=base_url)
+    published = fetch_authorized_published_apis(
+        bearer_token=bearer_token,
+        base_url=base_url,
+        error_ttl_seconds=15.0,
+    )
     summary = published.get(full_name)
     if summary is not None:
         snippets = build_consumer_snippets(summary, api_base_url=base_url)
@@ -104,14 +108,16 @@ def render_table_detail_dialog(
         on_dismiss=_clear_table_dialog,
     )
     def _dialog() -> None:
-        detail = run_async(
-            get_table_detail(
+        async def _load_detail():
+            tok = await dictionary_access_token(user)
+            return await get_table_detail(
                 table_name,
                 user.effective_groups,
-                bearer_token=run_async(dictionary_access_token(user)),
+                bearer_token=tok,
                 is_simulating=user.is_simulating,
             )
-        )
+
+        detail = run_async(_load_detail())
         if not detail:
             st.warning(t("dialog.table_not_accessible", locale=locale))
         else:

@@ -335,17 +335,19 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
     offset = st.session_state["portal_dataset_offset"]
     if cur_scope != "pbi":
         pinned_tbl = {p["asset_id"] for p in pins if p["asset_type"] == "table"}
-        page = run_async(
-            search_table_page(
+        async def _load_search_page():
+            tok = await dictionary_access_token(user)
+            return await search_table_page(
                 stripped,
                 groups,
-                bearer_token=run_async(dictionary_access_token(user)),
+                bearer_token=tok,
                 is_simulating=user.is_simulating,
                 pinned_ids=pinned_tbl,
                 offset=offset,
                 limit=_DATASET_PAGE_SIZE,
             )
-        )
+
+        page = run_async(_load_search_page())
         if page is None:
             dictionary_unavailable = True
             st.warning(t("app.dictionary_unavailable", locale=locale))

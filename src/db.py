@@ -67,6 +67,7 @@ OUTBOX_STREAM = "portal:stream:pending_sync"
 
 _RUNTIME_LOCK = threading.RLock()
 _RUNTIME: Optional["PortalStorageRuntime"] = None
+_MERGED_TABLE_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
 
 
 def _utc_now() -> datetime:
@@ -184,9 +185,16 @@ def reset_connections() -> None:
     """Close RO DuckDB connections and clear the storage runtime (for test isolation)."""
     global _RUNTIME
     with _RUNTIME_LOCK:
+        _MERGED_TABLE_CACHE.clear()
         if _RUNTIME is not None:
             _RUNTIME.ro_db.close()
             _RUNTIME = None
+    try:
+        from src.services.dd_client import clear_dd_cache
+
+        clear_dd_cache()
+    except Exception:
+        pass
 
 
 def check_readiness() -> bool:
@@ -214,14 +222,20 @@ def read_table_merged(table: str) -> list[dict[str, Any]]:
     """Read a durable table by merging RO DuckDB baseline with Redis overlay."""
     pk_field = PORTAL_DURABLE_TABLES[table]
     rt = get_runtime()
+    with _RUNTIME_LOCK:
+        epoch = rt.outbox.get_cache_epoch()
+        generation = rt.ro_db._generation
+        cached = _MERGED_TABLE_CACHE.get(table)
+        if cached is not None and cached[0] == epoch and cached[1] == generation:
+            return [dict(row) for row in cached[2]]
 
     def _read() -> list[dict[str, Any]]:
-        base_rows, generation = rt.ro_db.read_table_with_generation(table)
+        base_rows, gen = rt.ro_db.read_table_with_generation(table)
         return rt.outbox.read_merged(
             table,
             base_rows,
             pk_field,
-            snapshot_generation=generation,
+            snapshot_generation=gen,
         )
 
     def _exhausted() -> Any:
@@ -230,11 +244,18 @@ def read_table_merged(table: str) -> list[dict[str, Any]]:
             detail="Snapshot reload required; please retry.",
         )
 
-    return run_with_snapshot_reload(
+    rows = run_with_snapshot_reload(
         _read,
         lambda: _reload_runtime_snapshot(rt),
         on_exhausted=_exhausted,
     )
+    with _RUNTIME_LOCK:
+        _MERGED_TABLE_CACHE[table] = (
+            rt.outbox.get_cache_epoch(),
+            rt.ro_db._generation,
+            [dict(row) for row in rows],
+        )
+    return rows
 
 
 def read_ro_table(table: str) -> list[dict[str, Any]]:
@@ -253,13 +274,16 @@ def write_upsert(
     """Write an upsert into Redis overlay + ``stream:pending_sync`` + ``cache_epoch``."""
     pk_field = PORTAL_DURABLE_TABLES[table]
     ordered = {pk_field: row[pk_field], **{k: v for k, v in row.items() if k != pk_field}}
-    return get_runtime().outbox.write_upsert(
+    res = get_runtime().outbox.write_upsert(
         table,
         pk_field,
         ordered,
         actor=actor,
         correlation_id=correlation_id,
     )
+    with _RUNTIME_LOCK:
+        _MERGED_TABLE_CACHE.pop(table, None)
+    return res
 
 
 def write_delete(
@@ -271,13 +295,16 @@ def write_delete(
 ) -> dict[str, Any]:
     """Write a tombstone delete into Redis overlay + ``stream:pending_sync`` + ``cache_epoch``."""
     pk_field = PORTAL_DURABLE_TABLES[table]
-    return get_runtime().outbox.write_delete(
+    res = get_runtime().outbox.write_delete(
         table,
         pk_field,
         pk_value,
         actor=actor,
         correlation_id=correlation_id,
     )
+    with _RUNTIME_LOCK:
+        _MERGED_TABLE_CACHE.pop(table, None)
+    return res
 
 
 def drain_and_rebuild_snapshot(
@@ -302,6 +329,8 @@ def drain_and_rebuild_snapshot(
         target_tables,
         duckdb_manager=rt.ro_db if target.resolve() == rt.snapshot_path else None,
     )
+    with _RUNTIME_LOCK:
+        _MERGED_TABLE_CACHE.clear()
     return {
         **result,
         "snapshot_path": rebuild_res.snapshot_path,

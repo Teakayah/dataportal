@@ -1,0 +1,124 @@
+"""Regression tests for Data Portal performance optimizations."""
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import patch
+
+import httpx
+
+from src import db
+from src.services import dd_client
+
+
+def test_read_table_merged_uses_epoch_cache_and_invalidates_on_write(client):
+    rt = db.get_runtime()
+    with patch.object(rt.ro_db, "read_table_with_generation", wraps=rt.ro_db.read_table_with_generation) as mock_ro:
+        first = db.read_table_merged("portal_workspaces")
+        second = db.read_table_merged("portal_workspaces")
+        assert first == second
+        assert mock_ro.call_count == 1
+
+        db.write_upsert(
+            "portal_workspaces",
+            {
+                "workspace_id": "ws-perf",
+                "name": "Perf Workspace",
+                "description": "Cache test",
+                "domain": "IT",
+                "steward_email": "it@example.com",
+                "pbi_workspace_guid": "00000000-0000-0000-0000-000000000099",
+                "workspace_url": "https://app.powerbi.com/groups/perf",
+                "is_discoverable": True,
+                "sync_source": "curated",
+            },
+        )
+        third = db.read_table_merged("portal_workspaces")
+        assert any(row["workspace_id"] == "ws-perf" for row in third)
+        assert mock_ro.call_count == 2
+
+
+def test_dd_client_caches_live_reads_with_dynamic_pins_and_skips_403(monkeypatch):
+    dd_client.clear_dd_cache()
+    monkeypatch.setenv("DD_API_URL", "http://dd-api.local")
+    calls = {"list": 0, "search": 0, "detail": 0}
+    force_403 = {"flag": False}
+
+    class FakeDDClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            if force_403["flag"]:
+                return httpx.Response(403, request=httpx.Request("GET", url))
+            if url.endswith("/api/v1/tables"):
+                calls["list"] += 1
+                return httpx.Response(
+                    200,
+                    json=[{"full_name": "cat.fin.t1", "catalog_name": "cat", "schema_name": "fin", "table_name": "t1"}],
+                    request=httpx.Request("GET", url),
+                )
+            if url.endswith("/api/v1/search/datasets"):
+                calls["search"] += 1
+                return httpx.Response(
+                    200,
+                    json={"results": [{"full_name": "cat.fin.t1", "match_type": "Table"}], "total_count": 1},
+                    request=httpx.Request("GET", url),
+                )
+            calls["detail"] += 1
+            return httpx.Response(
+                200,
+                json={"full_name": "cat.fin.t1", "columns": []},
+                request=httpx.Request("GET", url),
+            )
+
+    monkeypatch.setattr(dd_client.httpx, "AsyncClient", lambda **_kw: FakeDDClient())
+
+    async def _exercise():
+        r1 = await dd_client.list_authorized_tables(["fin"], bearer_token="tok-1", pinned_ids=set())
+        r2 = await dd_client.list_authorized_tables(["fin"], bearer_token="tok-1", pinned_ids={"cat.fin.t1"})
+        assert r1[0]["is_pinned"] is False
+        assert r2[0]["is_pinned"] is True
+        assert calls["list"] == 1
+
+        p1 = await dd_client.search_table_page("t1", ["fin"], bearer_token="tok-1", pinned_ids=set())
+        p2 = await dd_client.search_table_page("t1", ["fin"], bearer_token="tok-1", pinned_ids={"cat.fin.t1"})
+        assert p1.results[0]["is_pinned"] is False
+        assert p2.results[0]["is_pinned"] is True
+        assert calls["search"] == 1
+
+        d1 = await dd_client.get_table_detail("cat.fin.t1", ["fin"], bearer_token="tok-1")
+        d2 = await dd_client.get_table_detail("cat.fin.t1", ["fin"], bearer_token="tok-1")
+        assert d1["full_name"] == d2["full_name"] == "cat.fin.t1"
+        assert calls["detail"] == 1
+
+        # Separate token must not reuse cached entry and 403 must never cache
+        force_403["flag"] = True
+        assert await dd_client.list_authorized_tables(["fin"], bearer_token="tok-2") is None
+
+    asyncio.run(_exercise())
+    dd_client.clear_dd_cache()
+
+
+def test_render_portal_header_reuses_passed_theme_mode(monkeypatch):
+    from platform_ui.theme import DEFAULT_BRAND_PROFILE
+    from src.ui import chrome as portal_chrome
+
+    get_mode_calls = {"n": 0}
+    monkeypatch.setattr(
+        portal_chrome,
+        "get_theme_mode",
+        lambda *_a, **_kw: get_mode_calls.__setitem__("n", get_mode_calls["n"] + 1) or "light",
+    )
+    monkeypatch.setattr(portal_chrome, "get_locale", lambda: "en")
+    monkeypatch.setattr(
+        portal_chrome,
+        "render_header",
+        lambda **_kw: {"signed_out": False, "locale": "en", "theme_mode": "dark", "tab": "overview"},
+    )
+    with patch.object(portal_chrome.st, "session_state", {"portal_tab": "overview"}):
+        portal_chrome.render_portal_header(None, DEFAULT_BRAND_PROFILE, theme_mode="dark")
+
+    assert get_mode_calls["n"] == 0
