@@ -29,7 +29,7 @@ def test_public_active_brand_and_theme_persistence(client):
     assert data["version"] == 1
     assert data["company_name"] == "Data Platform"
     assert data["logo_url"] == "/logo-mark.svg"
-    assert data["default_theme_mode"] == "system"
+    assert data["default_theme_mode"] == "light"
     assert data["light_tokens"]["paper"] == "#FAF7F0"
     assert data["dark_tokens"]["paper"] == "#161412"
 

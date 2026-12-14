@@ -1,11 +1,14 @@
 """Companion Data Dictionary client (``dd-api`` HTTP with RO DuckDB and demo fallbacks)."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import logging
 import re
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -22,8 +25,32 @@ logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _DD_CACHE_LOCK = threading.Lock()
 _DD_API_CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
-_DD_CACHE_TTL_S = 30.0
+_DD_CACHE_TTL_S = 120.0
 _MAX_DD_CACHE_ENTRIES = 128
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_POOLED_ASYNC_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+@asynccontextmanager
+async def _borrow_async_client():
+    """Reuse a per-event-loop keep-alive ``AsyncClient`` unless tests monkeypatch ``httpx.AsyncClient``."""
+    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            yield client
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            yield client
+        return
+    client = _POOLED_ASYNC_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = _ORIG_ASYNC_CLIENT(timeout=10.0)
+        _POOLED_ASYNC_CLIENTS[loop] = client
+    yield client
 
 
 def clear_dd_cache() -> None:
@@ -227,7 +254,7 @@ async def list_authorized_tables(
         if (cached := _dd_cache_get(ck)) is not None:
             return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in cached]
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with _borrow_async_client() as client:
                 resp = await client.get(
                     f"{dd_api}/api/v1/tables",
                     headers={"Authorization": f"Bearer {bearer_token}"},
@@ -281,7 +308,7 @@ async def search_table_page(
                 cached_total,
             )
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with _borrow_async_client() as client:
                 resp = await client.get(
                     f"{dd_api}/api/v1/search/datasets",
                     params={"q": query, "offset": offset, "limit": limit},

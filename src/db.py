@@ -37,7 +37,7 @@ DEFAULT_COMPANY_NAME = "Data Platform"
 DEFAULT_LOGO_URL = "/logo-mark.svg"
 DEFAULT_LOGO_ALT_EN = "Company logo"
 DEFAULT_LOGO_ALT_FR = "Logo de l'entreprise"
-DEFAULT_THEME_MODE = "system"
+DEFAULT_THEME_MODE = "light"
 
 # Every durable Portal table mapped to its primary key column.
 PORTAL_DURABLE_TABLES: dict[str, str] = {

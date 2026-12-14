@@ -167,6 +167,7 @@ def test_streamlit_locale_and_theme_toggle_preserves_state(client):
     en_btn = next(b for b in at.button if b.key == "platform_lang_en")
     en_btn.click().run()
     light_btn = next(b for b in at.button if b.key == "platform_theme_light")
+    assert all(b.key != "platform_theme_system" for b in at.button)
     light_btn.click().run()
     assert not at.exception
     assert at.session_state["portal_locale"] == "en"

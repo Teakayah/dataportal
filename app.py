@@ -69,7 +69,7 @@ def main() -> None:
     locale = get_locale()
     brand_profile = _load_active_brand()
     prefs = get_theme_preferences_for_user(user)
-    theme_mode = get_theme_mode(brand_profile.get("default_theme_mode", "system"), preferences=prefs)
+    theme_mode = get_theme_mode(brand_profile.get("default_theme_mode", "light"), preferences=prefs)
     inject_theme_css(
         brand_profile,
         theme_mode=theme_mode,

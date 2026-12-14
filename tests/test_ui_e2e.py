@@ -445,9 +445,9 @@ def test_theme_persists_across_signin_tabs_and_signout(client):
     def _assert_theme(app_test: AppTest, mode: str, expected_paper: str) -> None:
         assert not app_test.exception
         styles = "\n".join(m.value for m in app_test.markdown)
-        assert f":root, :root[data-theme] {{\n  --paper: {expected_paper};" in styles
+        assert f':root, :root[data-theme="{mode}"] {{\n  --paper: {expected_paper};' in styles
         other = "light" if mode == "dark" else "dark"
-        assert f':root[data-theme="{other}"] {{' not in styles
+        assert f':root[data-theme="{other}"] {{' in styles
         html_dump = "\n".join(str(getattr(h.proto, "body", "")) for h in app_test.get("html"))
         assert f"platform_theme_mode={mode}" in html_dump
 

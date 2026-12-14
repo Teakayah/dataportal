@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 from typing import Literal, Optional
+from urllib.parse import urlencode, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from platform_core.auth import safe_external_href
 from platform_core.middleware import set_theme_cookie
 from platform_ui.chrome import append_theme_query_param
 from platform_ui.tokens import ALLOWED_THEME_MODES
 
-from src.auth import AuthenticatedUser, get_current_user
+from src.auth import AuthenticatedUser, get_current_user, get_mock_personas
 from src.config import get_dd_app_url
 from src.db import (
     create_access_request,
@@ -41,6 +42,7 @@ from src.models import (
     WorkspaceOut,
 )
 from src.platform_auth import dictionary_access_token
+from src.services import demo_handoff
 from src.services.analytics import record_event
 from src.services.demo_handoff import dictionary_handoff_url, dictionary_table_link
 from src.services.assistant import answer_where_to_find
@@ -446,9 +448,34 @@ async def my_access_requests(user: AuthenticatedUser = Depends(get_current_user)
     return list_access_requests(user_oid=user.oid)
 
 
+def _record_navigation_telemetry(
+    *,
+    user_oid: str,
+    user_email: str,
+    department: str,
+    user_groups: list[str],
+    event_type: str,
+    asset_type: str,
+    asset_id: str,
+) -> None:
+    """Persist navigation telemetry and recent-item preference asynchronously after redirect."""
+    record_event(
+        user_oid=user_oid,
+        user_email=user_email,
+        department=department,
+        user_groups=user_groups,
+        event_type=event_type,
+        asset_type=asset_type,
+        asset_id=asset_id,
+    )
+    if asset_type in ("workspace", "dashboard", "table"):
+        upsert_preference(user_oid, asset_type, asset_id, "recent")
+
+
 @router.get("/go", include_in_schema=False)
 async def redirect_tracked_asset(
     request: Request,
+    background_tasks: BackgroundTasks,
     asset_type: Literal["workspace", "dashboard", "table", "app"] = Query(...),
     asset_id: str = Query(..., min_length=1, max_length=256),
     theme: Optional[str] = Query(default=None),
@@ -504,6 +531,7 @@ async def redirect_tracked_asset(
             detail="Requested external target is unavailable or unauthorized.",
         )
 
+    chosen_theme = ""
     if asset_type in ("table", "app"):
         chosen_theme = (
             (get_user_theme_mode(user.oid) or "").strip().lower()
@@ -514,16 +542,49 @@ async def redirect_tracked_asset(
             safe_target = append_theme_query_param(safe_target, chosen_theme) or safe_target
 
     if not user.is_simulating:
-        record_event(
+        background_tasks.add_task(
+            _record_navigation_telemetry,
             user_oid=user.oid,
             user_email=user.email,
             department=user.department,
-            user_groups=user.effective_groups,
+            user_groups=list(user.effective_groups),
             event_type=event_type,
             asset_type=asset_type,
             asset_id=clean_id,
         )
-        if asset_type in ("workspace", "dashboard", "table"):
-            upsert_preference(user.oid, asset_type, clean_id, "recent")
+
+    # Issue the one-time demo handoff code in one hop when redirecting to Dictionary.
+    if (
+        asset_type in ("table", "app")
+        and not user.is_simulating
+        and demo_handoff.get_handoff_secret()
+        and urlsplit(safe_target).path == demo_handoff.HANDOFF_PATH
+        and user.raw_token
+        and user.raw_token.startswith("mock-")
+    ):
+        persona = user.raw_token.removeprefix("mock-")
+        if persona in get_mock_personas():
+            table_param = clean_id if asset_type == "table" else ""
+            session = request.cookies.get("dd_portal_session", "")
+            code = demo_handoff.issue(
+                persona,
+                table_param,
+                session if session.startswith(demo_handoff.SESSION_PREFIX) else "",
+            )
+            params = {"demo_handoff": code}
+            if chosen_theme in ALLOWED_THEME_MODES:
+                params["theme"] = chosen_theme
+            redirect_resp = RedirectResponse(
+                url=f"{get_dd_app_url()}/?{urlencode(params)}",
+                status_code=status.HTTP_303_SEE_OTHER,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
+            if chosen_theme in ALLOWED_THEME_MODES:
+                set_theme_cookie(redirect_resp, chosen_theme)
+            return redirect_resp
 
     return RedirectResponse(url=safe_target, status_code=status.HTTP_302_FOUND)

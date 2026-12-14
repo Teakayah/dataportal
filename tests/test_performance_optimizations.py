@@ -122,3 +122,71 @@ def test_render_portal_header_reuses_passed_theme_mode(monkeypatch):
         portal_chrome.render_portal_header(None, DEFAULT_BRAND_PROFILE, theme_mode="dark")
 
     assert get_mode_calls["n"] == 0
+
+
+def test_portal_go_issues_single_hop_demo_handoff_and_records_telemetry(client, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from src.services import demo_handoff
+
+    secret = "perf-key-" + ("x" * 32)
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET", secret)
+    monkeypatch.setenv("DD_APP_URL", "http://localhost:8501")
+
+    assert client.post("/api/v1/auth/mock-login", json={"persona": "finance"}).status_code == 200
+    assert (
+        client.put(
+            "/api/v1/portal/theme",
+            json={"theme_mode": "dark"},
+            headers={"X-CSRF-Token": client.cookies.get("dd_csrf_token", "")},
+        ).status_code
+        == 200
+    )
+
+    resp_app = client.get(
+        "/api/v1/portal/go?asset_type=app&asset_id=datadictionary",
+        follow_redirects=False,
+    )
+    assert resp_app.status_code == 303
+    assert resp_app.headers["cache-control"] == "no-store"
+    assert resp_app.cookies.get("platform_theme_mode") == "dark"
+    loc = urlsplit(resp_app.headers["location"])
+    assert loc.netloc == "localhost:8501"
+    qs = parse_qs(loc.query)
+    assert "demo_handoff" in qs
+    assert qs.get("theme") == ["dark"]
+
+    redeem = client.post(
+        f"{demo_handoff.HANDOFF_PATH}/redeem",
+        json={"code": qs["demo_handoff"][0]},
+        headers={"X-Demo-Handoff-Key": secret},
+    )
+    assert redeem.status_code == 200
+    assert redeem.json()["persona"] == "finance"
+    assert redeem.json()["table"] == ""
+
+    resp_tbl = client.get(
+        "/api/v1/portal/go?asset_type=table&asset_id=research_org.finance.encumbrances",
+        follow_redirects=False,
+    )
+    assert resp_tbl.status_code == 303
+    loc_tbl = urlsplit(resp_tbl.headers["location"])
+    assert loc_tbl.netloc == "localhost:8501"
+    qs_tbl = parse_qs(loc_tbl.query)
+    redeem_tbl = client.post(
+        f"{demo_handoff.HANDOFF_PATH}/redeem",
+        json={"code": qs_tbl["demo_handoff"][0]},
+        headers={"X-Demo-Handoff-Key": secret},
+    )
+    assert redeem_tbl.status_code == 200
+    assert redeem_tbl.json()["table"] == "research_org.finance.encumbrances"
+
+    prefs = db.read_table_merged("portal_preferences")
+    assert any(
+        r.get("asset_type") == "table"
+        and r.get("asset_id") == "research_org.finance.encumbrances"
+        and r.get("pref_type") == "recent"
+        for r in prefs
+    )
+    events = db.read_table_merged("portal_events")
+    assert any(r.get("event_type") == "dictionary_handoff" and r.get("asset_id") == "datadictionary" for r in events)
