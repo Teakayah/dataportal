@@ -114,17 +114,21 @@ def list_brand_profiles() -> list[dict[str, Any]]:
     return profiles
 
 
+def _has_unsafe_label_chars(value: str) -> bool:
+    return any(ch in {"<", ">"} or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def preview_brand_profile(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate candidate brand tokens and contrast without persisting."""
     active = get_active_brand_profile()
     company_name = str(payload.get("company_name") or active["company_name"]).strip()
-    if len(company_name) < 1 or len(company_name) > 120:
-        raise ValueError("company_name must be between 1 and 120 characters.")
+    if len(company_name) < 1 or len(company_name) > 120 or _has_unsafe_label_chars(company_name):
+        raise ValueError("company_name must be 1–120 printable characters without '<' or '>'.")
     logo_url = sanitize_logo_url(str(payload.get("logo_url") or active["logo_url"]))
     logo_alt_en = str(payload.get("logo_alt_en") or active["logo_alt_en"]).strip()
     logo_alt_fr = str(payload.get("logo_alt_fr") or active["logo_alt_fr"]).strip()
-    if not logo_alt_en or not logo_alt_fr:
-        raise ValueError("Both logo_alt_en and logo_alt_fr are required.")
+    if not logo_alt_en or not logo_alt_fr or _has_unsafe_label_chars(logo_alt_en) or _has_unsafe_label_chars(logo_alt_fr):
+        raise ValueError("Both logo_alt_en and logo_alt_fr are required without HTML/control characters.")
     theme_mode = str(payload.get("default_theme_mode") or active["default_theme_mode"]).strip().lower()
     if theme_mode not in ALLOWED_THEME_MODES:
         raise ValueError("default_theme_mode must be 'system', 'light', or 'dark'.")

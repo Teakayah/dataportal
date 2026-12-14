@@ -15,6 +15,7 @@ from platform_core.auth import (
     AuthError,
     AuthorizationError,
     EntraJWTValidator,
+    IdentityProviderUnavailable,
     check_user_roles,
     resolve_mock_persona,
     sanitize_return_to,
@@ -360,6 +361,11 @@ async def _validate_entra_token(
     validator = _get_jwt_validator(tenant_id, audience)
     try:
         core_user = await validator.validate_token(token)
+    except IdentityProviderUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to fetch Entra ID signing keys.",
+        ) from exc
     except (AuthError, AuthorizationError) as exc:
         raise ValueError("Invalid or expired Entra ID token") from exc
     except httpx.HTTPError as exc:
@@ -369,10 +375,21 @@ async def _validate_entra_token(
         ) from exc
 
     claims = core_user.raw_claims or {}
-    if browser_auth() is not None and expected_nonce is None:
+    if expected_nonce is None:
         required_scope = get_platform_api_scope()
-        if claims.get("tid") != tenant_id or not claims.get("oid") or required_scope not in core_user.scopes:
-            raise ValueError("Valid delegated Portal access token required")
+        if browser_auth() is not None:
+            if claims.get("tid") != tenant_id or not claims.get("oid") or required_scope not in core_user.scopes:
+                raise ValueError("Valid delegated Portal access token required")
+        else:
+            raw_roles = list(core_user.roles) + list(core_user.app_roles)
+            distinct_api_aud = bool(get_api_audience() and get_client_id() and get_api_audience() != get_client_id())
+            if claims.get("nonce") or (
+                distinct_api_aud
+                and claims.get("aud") == get_client_id()
+                and required_scope not in core_user.scopes
+                and not raw_roles
+            ):
+                raise ValueError("Valid Portal API access token required (ID tokens are rejected)")
 
     if expected_nonce is not None:
         token_nonce = claims.get("nonce")
@@ -380,7 +397,7 @@ async def _validate_entra_token(
             raise ValueError("Invalid OIDC token nonce")
 
     groups = list(core_user.groups)
-    if not groups and "groups" in (claims.get("_claim_names") or {}):
+    if not groups and ("groups" in (claims.get("_claim_names") or {}) or bool(claims.get("hasgroups"))):
         try:
             obo = await validator.exchange_obo_token(
                 token, ["https://graph.microsoft.com/GroupMember.Read.All"]
@@ -505,7 +522,14 @@ async def get_current_user(
     if used_cookie and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
         csrf_cookie = request.cookies.get("dd_csrf_token", "")
         csrf_header = request.headers.get("x-csrf-token", "")
-        if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+        rec = session_store.get_session(token) if token.startswith(session_store.SESSION_PREFIX) else None
+        expected_csrf = (rec or {}).get("csrf_token") or csrf_cookie
+        if (
+            not csrf_cookie
+            or not csrf_header
+            or not hmac.compare_digest(csrf_cookie, csrf_header)
+            or not hmac.compare_digest(str(expected_csrf), csrf_header)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Missing or invalid CSRF token.",

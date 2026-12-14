@@ -59,15 +59,16 @@ def _render_insights_toolbar(user: AuthenticatedUser, *, locale: str) -> None:
     with st.container(horizontal=True, gap="small"):
         if st.button(t("admin.refresh", locale=locale), key="admin_refresh_insights", icon=material_icon("refresh")):
             st.rerun()
-        csv_data = export_events_csv(days=30)
-        st.download_button(
-            t("admin.export_csv", locale=locale),
-            data=csv_data,
-            file_name="portal_utilization.csv",
-            mime="text/csv",
-            key="admin_export_csv",
-            icon=material_icon("download"),
-        )
+        if user.is_admin:
+            csv_data = export_events_csv(days=30)
+            st.download_button(
+                t("admin.export_csv", locale=locale),
+                data=csv_data,
+                file_name="portal_utilization.csv",
+                mime="text/csv",
+                key="admin_export_csv",
+                icon=material_icon("download"),
+            )
         if user.has_role("service_operator") and st.button(
             t("admin.sync_databricks", locale=locale),
             key="admin_sync_dbx",

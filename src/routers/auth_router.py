@@ -76,9 +76,10 @@ def _msal_session_manager() -> Optional[RedisMSALSessionManager]:
 
 
 def _issue_session_cookies(response: Response, token: str, max_age: int = 3600) -> None:
-    """Set ``dd_portal_session`` (HttpOnly) and ``dd_csrf_token`` cookies with env-aware flags."""
+    """Set ``dd_portal_session`` (HttpOnly) and ``dd_csrf_token`` cookies bound to server session."""
     secure_cookie = get_environment() != "development"
-    csrf_token = secrets.token_urlsafe(32)
+    rec = session_store.get_session(token) if token.startswith(session_store.SESSION_PREFIX) else None
+    csrf_token = (rec or {}).get("csrf_token") or secrets.token_urlsafe(32)
     response.set_cookie(
         key="dd_portal_session",
         value=token,
@@ -238,7 +239,8 @@ async def auth_callback(
         department=_infer_department(groups),
         groups=groups,
         roles=roles,
-        raw_token=msal_sid,
+        raw_token=None,
+        msal_sid=msal_sid,
         ttl_seconds=manager.session_ttl_seconds,
     )
 
@@ -361,16 +363,25 @@ async def logout(request: Request, response: Response):
     if old_cookie:
         csrf_cookie = request.cookies.get("dd_csrf_token", "")
         csrf_header = request.headers.get("X-CSRF-Token", "")
-        if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+        rec = session_store.get_session(old_cookie)
+        expected_csrf = (rec or {}).get("csrf_token") or csrf_cookie
+        if (
+            not csrf_cookie
+            or not csrf_header
+            or not hmac.compare_digest(csrf_cookie, csrf_header)
+            or not hmac.compare_digest(str(expected_csrf), csrf_header)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Missing or invalid CSRF token.",
             )
-        rec = session_store.get_session(old_cookie)
-        if rec and isinstance(rec.get("raw_token"), str) and not rec["raw_token"].startswith("mock-"):
+        msal_ref = (rec or {}).get("msal_sid") or (
+            rec.get("raw_token") if rec and isinstance(rec.get("raw_token"), str) and not rec["raw_token"].startswith("mock-") else None
+        )
+        if msal_ref:
             mgr = _msal_session_manager()
             if mgr:
-                mgr.delete_session(rec["raw_token"])
+                mgr.delete_session(msal_ref)
         session_store.revoke_session(old_cookie)
         if is_mock_auth_enabled():
             demo_handoff.revoke_session(old_cookie)

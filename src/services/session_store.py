@@ -42,6 +42,8 @@ def create_session(
     groups: list[str],
     roles: list[str],
     raw_token: Optional[str] = None,
+    msal_sid: Optional[str] = None,
+    csrf_token: Optional[str] = None,
     ttl_seconds: int = DEFAULT_SESSION_TTL,
     token_exp_epoch: Optional[int] = None,
 ) -> str:
@@ -62,11 +64,21 @@ def create_session(
         "groups": list(groups),
         "roles": list(roles),
         "raw_token": raw_token,
+        "msal_sid": msal_sid,
+        "csrf_token": csrf_token or secrets.token_urlsafe(32),
         "expires_at": expires_at,
         "created_at": now,
     }
     client = _redis()
     client.set(f"{_KEY_PREFIX}{session_id}", json.dumps(record), ex=effective_ttl)
+    # Prune expired index entries on write so Redis index cannot grow unboundedly
+    existing_index = client.hgetall(_INDEX_KEY)
+    expired_sids = [
+        sid for sid, exp_raw in existing_index.items()
+        if not exp_raw or float(exp_raw) <= now
+    ]
+    if expired_sids:
+        client.hdel(_INDEX_KEY, *expired_sids)
     client.hset(_INDEX_KEY, session_id, str(expires_at))
     return session_id
 

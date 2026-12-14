@@ -191,6 +191,8 @@ async def list_authorized_tables(
                         row["steward_email"] = row.get("steward_email")
                         row["is_pinned"] = row.get("full_name", "") in pinned
                     return data
+                if resp.status_code in (401, 403):
+                    return None
         except Exception as exc:
             logger.debug("dd-api unreachable (%s), using local Unity Catalog cache.", exc)
 
@@ -226,6 +228,8 @@ async def search_table_page(
                     params={"q": query, "offset": offset, "limit": limit},
                     headers={"Authorization": f"Bearer {bearer_token}"},
                 )
+                if resp.status_code in (401, 403):
+                    return None
                 resp.raise_for_status()
                 page = resp.json()
                 rows = []
@@ -300,7 +304,7 @@ async def get_table_detail(
                         "columns": payload.get("columns", []),
                         "dd_app_link": dd_link,
                     }
-                if resp.status_code == 404:
+                if resp.status_code in (401, 403, 404):
                     return None
         except Exception as exc:
             logger.debug("dd-api detail unreachable (%s), using local RO DuckDB.", exc)

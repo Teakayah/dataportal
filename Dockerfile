@@ -30,7 +30,7 @@ COPY src ./src
 COPY locale ./locale
 
 RUN mkdir -p /data /var/data/snapshots /tmp && \
-    chown -R 10001:10001 /app /data /var/data/snapshots /tmp
+    chown -R 10001:10001 /data /var/data/snapshots /tmp
 
 USER 10001:10001
 EXPOSE 8000 8501

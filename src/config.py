@@ -146,6 +146,7 @@ def dictionary_api_required() -> bool:
         bool(get_dd_demo_personas_path())
         or os.getenv("DD_API_REQUIRED", "").strip().lower() == "true"
         or platform_auth_enabled()
+        or (bool(get_dd_api_url()) and get_environment() != "development")
     )
 
 

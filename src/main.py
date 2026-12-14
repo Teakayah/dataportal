@@ -5,10 +5,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from platform_core.config import validate_auth_config
 from platform_core.middleware import register_brand_asset_routes, register_platform_middleware
 from platform_ui.icons import FAVICON_PATH, LOGO_MARK_RAW_SVG
 
-from src.config import get_allowed_origins, get_environment
+from src.config import get_allowed_origins, get_environment, platform_auth_enabled
 from src.db import get_runtime
 from src.routers import admin, auth_router, brand, health, portal
 
@@ -18,6 +19,8 @@ async def lifespan(app: FastAPI):
     """Initialize Redis write-behind + RO DuckDB snapshot runtime during FastAPI startup."""
     from src.platform_auth import browser_auth
 
+    if platform_auth_enabled() or get_environment() != "development":
+        validate_auth_config()
     browser_auth()
     get_runtime()
     yield

@@ -12,3 +12,4 @@ This directory records the key architectural decisions made for **Data Portal**,
 | [ADR-006](./ADR-006-bilingual-en-fr-and-wcag-aa-accessibility.md) | Bilingual EN/FR Localization & WCAG 2.1 AA Accessibility | Accepted | UX & Accessibility |
 | [ADR-007](./ADR-007-production-entra-sso-and-oidc-gateway.md) | Production Entra SSO, Session Isolation & OIDC Gateway Hardening | Accepted | Security & Identity |
 | [ADR-008](./ADR-008-company-branding-and-admin-api.md) | Versioned Company Branding, Dark Mode & Scoped Admin API | Accepted | Governance & UX |
+| [ADR-009](./ADR-009-security-hardening-and-session-isolation.md) | December 2026 Security Hardening & Session Isolation | Accepted | Security & Identity |
