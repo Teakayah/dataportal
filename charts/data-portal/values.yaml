@@ -85,19 +85,21 @@ platform-app:
   networkPolicy:
     enabled: true
     allowDns: true
-    egressPorts:
-      - 443
-      - 6379
+    controllerPodLabels: {app.kubernetes.io/component: controller}
+    redisPodLabels: {app.kubernetes.io/name: redis}
+    redisCidrs: []
+    httpsCidrs: []
+    componentPeers: {}
 
   redis:
     urlSecret:
-      name: redis-auth
+      name: data-portal-redis
       key: url
     tls:
       enabled: true
     auth:
       enabled: true
-      existingSecret: redis-auth
+      existingSecret: data-portal-redis
       existingSecretKey: password
     persistence:
       appendonly: true
@@ -118,7 +120,6 @@ platform-app:
     ALLOWED_ORIGINS: https://dataportal.internal
     PLATFORM_AUTH_ENABLED: "true"
     PLATFORM_AUTH_DICTIONARY_SCOPE: ""
-    PORTAL_API_URL: http://dd-portal-api:8000
     ADMIN_GROUPS: admin_group
     EDITOR_GROUPS: editor_group,finance_group,admin_group
 

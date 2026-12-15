@@ -42,8 +42,8 @@ auth:
 
 redis:
   url: ""
-  password_secret: redis-auth
-  url_secret: redis-auth
+  password_secret: data-portal-redis
+  url_secret: data-portal-redis
   tls_enabled: true
   appendonly: true
 
