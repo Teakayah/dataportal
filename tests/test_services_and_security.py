@@ -1736,5 +1736,5 @@ def test_demo_session_theme_roundtrip_and_browser_login_cookie(client, monkeypat
         follow_redirects=False,
     )
     assert logged_in.status_code == 303
-    assert f"theme=dark" in logged_in.headers["location"]
+    assert "theme=dark" in logged_in.headers["location"]
     assert client.cookies.get("platform_theme_mode") == "dark"

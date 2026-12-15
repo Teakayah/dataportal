@@ -1,14 +1,8 @@
 """Companion Data Dictionary client (``dd-api`` HTTP with RO DuckDB and demo fallbacks)."""
 from __future__ import annotations
 
-import asyncio
-from contextlib import asynccontextmanager
-import hashlib
 import logging
 import re
-import threading
-import time
-import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -16,6 +10,7 @@ from urllib.parse import quote
 
 import duckdb
 import httpx
+from platform_core.http_client import ServiceTransportPool
 
 from src.config import dictionary_api_required, get_dd_api_url, get_duckdb_catalog_path
 from src.db import _group_placeholders, read_ro_table
@@ -23,72 +18,7 @@ from src.services.demo_handoff import dictionary_table_link
 
 logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_DD_CACHE_LOCK = threading.Lock()
-_DD_API_CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
-_DD_CACHE_TTL_S = 120.0
-_MAX_DD_CACHE_ENTRIES = 128
-_ORIG_ASYNC_CLIENT = httpx.AsyncClient
-_POOLED_ASYNC_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
-    weakref.WeakKeyDictionary()
-)
-
-
-@asynccontextmanager
-async def _borrow_async_client():
-    """Reuse a per-event-loop keep-alive ``AsyncClient`` unless tests monkeypatch ``httpx.AsyncClient``."""
-    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            yield client
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            yield client
-        return
-    client = _POOLED_ASYNC_CLIENTS.get(loop)
-    if client is None or client.is_closed:
-        client = _ORIG_ASYNC_CLIENT(timeout=10.0)
-        _POOLED_ASYNC_CLIENTS[loop] = client
-    yield client
-
-
-def clear_dd_cache() -> None:
-    """Clear the bounded ``dd-api`` HTTP read cache."""
-    with _DD_CACHE_LOCK:
-        _DD_API_CACHE.clear()
-
-
-def _dd_cache_get(key: tuple[Any, ...]) -> Any:
-    now = time.monotonic()
-    with _DD_CACHE_LOCK:
-        entry = _DD_API_CACHE.get(key)
-        if entry is None:
-            return None
-        expires_at, payload = entry
-        if now < expires_at:
-            return payload
-        _DD_API_CACHE.pop(key, None)
-    return None
-
-
-def _dd_cache_set(key: tuple[Any, ...], payload: Any, ttl_seconds: float = _DD_CACHE_TTL_S) -> None:
-    if ttl_seconds <= 0:
-        return
-    now = time.monotonic()
-    with _DD_CACHE_LOCK:
-        expired = [k for k, (exp, _) in _DD_API_CACHE.items() if now >= exp]
-        for k in expired:
-            _DD_API_CACHE.pop(k, None)
-        _DD_API_CACHE.pop(key, None)
-        while len(_DD_API_CACHE) >= _MAX_DD_CACHE_ENTRIES:
-            oldest = next(iter(_DD_API_CACHE))
-            _DD_API_CACHE.pop(oldest, None)
-        _DD_API_CACHE[key] = (now + ttl_seconds, payload)
-
-
-def _token_hash(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+dictionary_pool = ServiceTransportPool()
 
 
 def is_valid_table_segment(segment: str) -> bool:
@@ -250,11 +180,8 @@ async def list_authorized_tables(
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
-        ck = ("list", dd_api, _token_hash(bearer_token))
-        if (cached := _dd_cache_get(ck)) is not None:
-            return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in cached]
         try:
-            async with _borrow_async_client() as client:
+            async with dictionary_pool.client() as client:
                 resp = await client.get(
                     f"{dd_api}/api/v1/tables",
                     headers={"Authorization": f"Bearer {bearer_token}"},
@@ -268,7 +195,6 @@ async def list_authorized_tables(
                             "domain": row.get("domain") or str(row.get("schema_name") or "").title(),
                             "steward_email": row.get("steward_email"),
                         })
-                    _dd_cache_set(ck, normalized)
                     return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in normalized]
                 if resp.status_code in (401, 403):
                     return None
@@ -300,15 +226,8 @@ async def search_table_page(
     dd_api = get_dd_api_url()
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
-        ck = ("search", dd_api, _token_hash(bearer_token), query, int(offset), int(limit))
-        if (cached := _dd_cache_get(ck)) is not None:
-            cached_rows, cached_total = cached
-            return DatasetPage(
-                [{**row, "is_pinned": row["full_name"] in pinned} for row in cached_rows],
-                cached_total,
-            )
         try:
-            async with _borrow_async_client() as client:
+            async with dictionary_pool.client() as client:
                 resp = await client.get(
                     f"{dd_api}/api/v1/search/datasets",
                     params={"q": query, "offset": offset, "limit": limit},
@@ -331,7 +250,6 @@ async def search_table_page(
                         "domain": result.get("domain") or schema.title(),
                     })
                 total_count = int(page["total_count"])
-                _dd_cache_set(ck, (rows, total_count))
                 return DatasetPage(
                     [{**row, "is_pinned": row["full_name"] in pinned} for row in rows],
                     total_count,
@@ -375,11 +293,8 @@ async def get_table_detail(
     dd_link = dictionary_table_link(full_name, is_simulating=is_simulating)
 
     if dd_api and bearer_token and not is_simulating:
-        ck = ("detail", dd_api, _token_hash(bearer_token), full_name)
-        if (cached := _dd_cache_get(ck)) is not None:
-            return {**cached, "dd_app_link": dd_link}
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with dictionary_pool.client() as client:
                 c_seg, s_seg, t_seg = (quote(p, safe="") for p in parts)
                 resp = await client.get(
                     f"{dd_api}/api/v1/tables/{c_seg}/{s_seg}/{t_seg}",
@@ -397,7 +312,6 @@ async def get_table_detail(
                         "columns": payload.get("columns", []),
                         "dd_app_link": dd_link,
                     }
-                    _dd_cache_set(ck, detail_data)
                     return dict(detail_data)
                 if resp.status_code in (401, 403, 404):
                     return None

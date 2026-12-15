@@ -11,6 +11,7 @@ from platform_ui.icons import FAVICON_PATH, LOGO_MARK_RAW_SVG
 
 from src.config import get_allowed_origins, get_environment, platform_auth_enabled
 from src.db import get_runtime
+from src.services.dd_client import dictionary_pool
 from src.routers import admin, auth_router, brand, health, portal
 
 
@@ -23,7 +24,8 @@ async def lifespan(app: FastAPI):
         validate_auth_config()
     browser_auth()
     get_runtime()
-    yield
+    async with dictionary_pool.lifespan():
+        yield
 
 
 app = FastAPI(

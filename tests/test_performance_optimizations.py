@@ -37,8 +37,7 @@ def test_read_table_merged_uses_epoch_cache_and_invalidates_on_write(client):
         assert mock_ro.call_count == 2
 
 
-def test_dd_client_caches_live_reads_with_dynamic_pins_and_skips_403(monkeypatch):
-    dd_client.clear_dd_cache()
+def test_dd_client_rechecks_live_reads_with_dynamic_pins_and_handles_403(monkeypatch):
     monkeypatch.setenv("DD_API_URL", "http://dd-api.local")
     calls = {"list": 0, "search": 0, "detail": 0}
     force_403 = {"flag": False}
@@ -81,25 +80,25 @@ def test_dd_client_caches_live_reads_with_dynamic_pins_and_skips_403(monkeypatch
         r2 = await dd_client.list_authorized_tables(["fin"], bearer_token="tok-1", pinned_ids={"cat.fin.t1"})
         assert r1[0]["is_pinned"] is False
         assert r2[0]["is_pinned"] is True
-        assert calls["list"] == 1
+        assert calls["list"] == 2
 
         p1 = await dd_client.search_table_page("t1", ["fin"], bearer_token="tok-1", pinned_ids=set())
         p2 = await dd_client.search_table_page("t1", ["fin"], bearer_token="tok-1", pinned_ids={"cat.fin.t1"})
         assert p1.results[0]["is_pinned"] is False
         assert p2.results[0]["is_pinned"] is True
-        assert calls["search"] == 1
+        assert calls["search"] == 2
 
         d1 = await dd_client.get_table_detail("cat.fin.t1", ["fin"], bearer_token="tok-1")
         d2 = await dd_client.get_table_detail("cat.fin.t1", ["fin"], bearer_token="tok-1")
         assert d1["full_name"] == d2["full_name"] == "cat.fin.t1"
-        assert calls["detail"] == 1
+        assert calls["detail"] == 2
 
-        # Separate token must not reuse cached entry and 403 must never cache
+        # Same token must reflect revoked access on every live read.
         force_403["flag"] = True
-        assert await dd_client.list_authorized_tables(["fin"], bearer_token="tok-2") is None
+        assert await dd_client.list_authorized_tables(["fin"], bearer_token="tok-1") is None
+        assert await dd_client.get_table_detail("cat.fin.t1", ["fin"], bearer_token="tok-1") is None
 
     asyncio.run(_exercise())
-    dd_client.clear_dd_cache()
 
 
 def test_render_portal_header_reuses_passed_theme_mode(monkeypatch):
@@ -190,3 +189,65 @@ def test_portal_go_issues_single_hop_demo_handoff_and_records_telemetry(client, 
     )
     events = db.read_table_merged("portal_events")
     assert any(r.get("event_type") == "dictionary_handoff" and r.get("asset_id") == "datadictionary" for r in events)
+
+
+def test_online_search_rechecks_grant_for_same_bearer_and_page(monkeypatch):
+    monkeypatch.setenv("DD_API_URL", "https://dictionary.internal")
+    calls = []
+
+    def respond(request):
+        calls.append((request.headers["Authorization"], request.url))
+        rows = [{"full_name": "cat.finance.private"}] if len(calls) == 1 else []
+        return httpx.Response(200, json={"results": rows, "total_count": len(rows)})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond)))
+
+    async def exercise():
+        async def search():
+            return await dd_client.search_table_page("private", ["finance"], bearer_token="same-token")
+
+        assert (await search()).total_count == 1
+        after = await search()
+        assert after.total_count == 0 and after.results == []
+        assert len(calls) == 2 and calls[0] == calls[1]
+
+    asyncio.run(exercise())
+
+
+def test_search_catalog_batches_reads_and_applies_grant_changes(client):
+    rt = db.get_runtime()
+    grant = {"perm_id": "test-batch-grant", "asset_type": "workspace",
+             "asset_id": "test-batch-workspace", "principal": "test-batch-group"}
+    key = ("workspace", grant["asset_id"])
+    db.write_upsert("portal_permissions", grant)
+    with patch.object(rt.redis, "pipeline", wraps=rt.redis.pipeline) as pipeline:
+        first = db.read_search_catalog()
+        assert first.permissions[key] == [grant["principal"]]
+        assert pipeline.call_count == 1
+    db.write_delete("portal_permissions", grant["perm_id"])
+    with patch.object(rt.ro_db, "read_table", wraps=rt.ro_db.read_table) as read:
+        assert key not in db.read_search_catalog().permissions
+        assert not read.called
+    rt.ro_db.swap_snapshot(rt.snapshot_path)
+    with patch.object(rt.ro_db, "read_table", wraps=rt.ro_db.read_table) as read:
+        assert key not in db.read_search_catalog().permissions
+        assert read.call_count == 4
+
+
+def test_write_during_merged_read_does_not_poison_next_read(client, monkeypatch):
+    rt = db.get_runtime()
+    original = rt.outbox.read_merged
+    grant = {"perm_id": "concurrent", "asset_type": "workspace",
+             "asset_id": "test-ws", "principal": "test-group"}
+    db.write_upsert("portal_permissions", grant)
+
+    def revoke_after_read(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        db.write_delete("portal_permissions", grant["perm_id"])
+        return rows
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rt.outbox, "read_merged", revoke_after_read)
+        assert grant in db.read_table_merged("portal_permissions")
+    assert grant not in db.read_table_merged("portal_permissions")

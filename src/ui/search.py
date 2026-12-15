@@ -11,11 +11,13 @@ from src.db import (
     get_user_preferences,
     list_authorized_dashboards,
     list_authorized_workspaces,
+    read_search_catalog,
     upsert_preference,
 )
 from src.platform_auth import dictionary_access_token
 from src.services.dd_client import search_table_page
 from src.services.demo_handoff import dictionary_table_link
+from src.ui.cards import open_access_request, open_table_preview
 from src.ui.i18n import format_domain, format_number_locale, format_table_title, t
 from src.ui.state import (
     log_ui_event,
@@ -54,9 +56,6 @@ def _apply_sample_query(term: str) -> None:
     st.session_state["portal_pending_search_query"] = term
     st.session_state["portal_search_query"] = term
     st.session_state["portal_last_logged_search"] = None
-
-
-from src.ui.cards import open_access_request, open_table_preview
 
 
 def _render_search_filters(*, locale: str) -> tuple[str, str, bool]:
@@ -303,15 +302,16 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
         return
 
     groups = user.effective_groups
-    pins, _ = get_user_preferences(user.oid)
+    catalog = read_search_catalog() if cur_scope != "tables" else None
+    pins, _ = get_user_preferences(user.oid, catalog=catalog)
     needle = stripped.lower()
     matched_ws = []
     matched_db = []
     if cur_scope != "tables":
         pinned_ws = {p["asset_id"] for p in pins if p["asset_type"] == "workspace"}
         pinned_db = {p["asset_id"] for p in pins if p["asset_type"] == "dashboard"}
-        all_ws = list_authorized_workspaces(groups, include_discoverable=include_disc, pinned_ids=pinned_ws)
-        all_db = list_authorized_dashboards(groups, include_discoverable=include_disc, pinned_ids=pinned_db)
+        all_ws = list_authorized_workspaces(groups, include_discoverable=include_disc, pinned_ids=pinned_ws, catalog=catalog)
+        all_db = list_authorized_dashboards(groups, include_discoverable=include_disc, pinned_ids=pinned_db, catalog=catalog)
         matched_ws = [
             w for w in all_ws
             if needle in w["name"].lower() or needle in w["description"].lower() or needle in w["domain"].lower()

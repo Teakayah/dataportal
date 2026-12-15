@@ -13,7 +13,7 @@ from fastapi import HTTPException, status
 from platform_core.admin import AdminAuditStore, IdempotencyGuard
 from platform_core.config import ConfigError, get_tenant_id, is_mock_auth_enabled
 from platform_core.db import ReadOnlyDuckDBManager, build_snapshot_db
-from platform_core.outbox import WriteBehindStore, run_with_snapshot_reload
+from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore, run_with_snapshot_reload
 from platform_core.preferences import SharedThemePreferences, THEME_PREFERENCES_TABLE, ThemePreferences
 from platform_core.redis_client import InMemoryRedisClient, RedisClient, get_redis_client
 from platform_core.sync_worker import (
@@ -67,7 +67,7 @@ OUTBOX_STREAM = "portal:stream:pending_sync"
 
 _RUNTIME_LOCK = threading.RLock()
 _RUNTIME: Optional["PortalStorageRuntime"] = None
-_MERGED_TABLE_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+_MERGED_TABLE_CACHE: dict[str, tuple[int, tuple[int, int], list[dict[str, Any]]]] = {}
 
 
 def _utc_now() -> datetime:
@@ -107,6 +107,7 @@ class PortalStorageRuntime:
     sync_worker: PlatformSyncWorker | None
     idempotency: IdempotencyGuard
     audit_store: AdminAuditStore
+    catalog_base: tuple[tuple[int, int], dict[str, list[dict[str, Any]]]] | None = None
 
 
 def _build_warehouse_sink(rt: PortalStorageRuntime) -> WarehouseSink:
@@ -189,12 +190,6 @@ def reset_connections() -> None:
         if _RUNTIME is not None:
             _RUNTIME.ro_db.close()
             _RUNTIME = None
-    try:
-        from src.services.dd_client import clear_dd_cache
-
-        clear_dd_cache()
-    except Exception:
-        pass
 
 
 def check_readiness() -> bool:
@@ -210,7 +205,7 @@ def check_readiness() -> bool:
     return True
 
 
-def _reload_runtime_snapshot(rt: PortalRuntime) -> bool:
+def _reload_runtime_snapshot(rt: PortalStorageRuntime) -> bool:
     """Swap the RO DuckDB snapshot if present on disk and report whether a reload occurred."""
     if rt.snapshot_path.exists():
         rt.ro_db.swap_snapshot(rt.snapshot_path)
@@ -224,9 +219,9 @@ def read_table_merged(table: str) -> list[dict[str, Any]]:
     rt = get_runtime()
     with _RUNTIME_LOCK:
         epoch = rt.outbox.get_cache_epoch()
-        generation = rt.ro_db._generation
+        version = rt.ro_db.snapshot_version
         cached = _MERGED_TABLE_CACHE.get(table)
-        if cached is not None and cached[0] == epoch and cached[1] == generation:
+        if cached is not None and cached[0] == epoch and cached[1] == version:
             return [dict(row) for row in cached[2]]
 
     def _read() -> list[dict[str, Any]]:
@@ -250,11 +245,9 @@ def read_table_merged(table: str) -> list[dict[str, Any]]:
         on_exhausted=_exhausted,
     )
     with _RUNTIME_LOCK:
-        _MERGED_TABLE_CACHE[table] = (
-            rt.outbox.get_cache_epoch(),
-            rt.ro_db._generation,
-            [dict(row) for row in rows],
-        )
+        # A concurrent write must never stamp stale rows with a newer epoch.
+        if rt is _RUNTIME and rt.ro_db.snapshot_version == version:
+            _MERGED_TABLE_CACHE[table] = (epoch, version, [dict(row) for row in rows])
     return rows
 
 
@@ -354,8 +347,39 @@ def _group_placeholders(groups: list[str]) -> tuple[str, list[Any]]:
     return ph, clean
 
 
-def _index_permissions() -> tuple[dict[tuple[str, str], list[str]], dict[str, int]]:
-    perms = read_table_merged("portal_permissions")
+@dataclass(frozen=True)
+class SearchCatalog:
+    workspaces: list[dict[str, Any]]
+    dashboards: list[dict[str, Any]]
+    permissions: dict[tuple[str, str], list[str]]
+    preferences: list[dict[str, Any]]
+
+
+def read_search_catalog() -> SearchCatalog:
+    """Only reuse immutable snapshot rows. Recheck permissions and pins on each request."""
+    rt = get_runtime()
+    tables = ("portal_workspaces", "portal_dashboards", "portal_permissions", "portal_preferences")
+
+    def read() -> SearchCatalog:
+        with rt.ro_db.snapshot_read() as version:
+            if rt.catalog_base is None or rt.catalog_base[0] != version:
+                rt.catalog_base = (version, {t: rt.ro_db.read_table(t) for t in tables})
+            base = rt.catalog_base[1]
+        overlays = rt.outbox.read_overlays(tables, snapshot_generation=version[0])
+        if rt.ro_db.snapshot_version != version:
+            raise SnapshotOutOfDate("Portal catalog changed during the overlay read")
+        workspaces, dashboards, permissions, preferences = (
+            rt.outbox.merge_overlay(base[t], PORTAL_DURABLE_TABLES[t], overlays[t]) for t in tables
+        )
+        return SearchCatalog(workspaces, dashboards, _index_permissions(permissions), preferences)
+
+    def exhausted():
+        raise HTTPException(status_code=503, detail="Snapshot reload required; please retry.")
+
+    return run_with_snapshot_reload(read, lambda: _reload_runtime_snapshot(rt), on_exhausted=exhausted)
+
+
+def _index_permissions(perms: list[dict[str, Any]]) -> dict[tuple[str, str], list[str]]:
     by_asset: dict[tuple[str, str], list[str]] = {}
     for p in perms:
         key = (str(p.get("asset_type") or ""), str(p.get("asset_id") or ""))
@@ -364,20 +388,21 @@ def _index_permissions() -> tuple[dict[tuple[str, str], list[str]], dict[str, in
             bucket = by_asset.setdefault(key, [])
             if principal not in bucket:
                 bucket.append(principal)
-    return by_asset, {}
+    return by_asset
 
 
 def list_authorized_workspaces(
     effective_groups: list[str],
     include_discoverable: bool = False,
     pinned_ids: Optional[set[str]] = None,
+    *, catalog: SearchCatalog | None = None,
 ) -> list[dict[str, Any]]:
     """Return Power BI workspaces authorized for ``effective_groups`` (or discoverable)."""
     pinned = pinned_ids or set()
     caller = _group_set(effective_groups)
-    workspaces = read_table_merged("portal_workspaces")
-    dashboards = read_table_merged("portal_dashboards")
-    by_asset, _ = _index_permissions()
+    workspaces = catalog.workspaces if catalog else read_table_merged("portal_workspaces")
+    dashboards = catalog.dashboards if catalog else read_table_merged("portal_dashboards")
+    by_asset = catalog.permissions if catalog else _index_permissions(read_table_merged("portal_permissions"))
 
     db_counts: dict[str, int] = {}
     for d in dashboards:
@@ -423,13 +448,15 @@ def list_authorized_dashboards(
     include_discoverable: bool = False,
     workspace_id: Optional[str] = None,
     pinned_ids: Optional[set[str]] = None,
+    *, catalog: SearchCatalog | None = None,
 ) -> list[dict[str, Any]]:
     """Return Power BI dashboards authorized for ``effective_groups`` (or discoverable)."""
     pinned = pinned_ids or set()
     caller = _group_set(effective_groups)
-    workspaces = {str(w["workspace_id"]): w for w in read_table_merged("portal_workspaces")}
-    dashboards = read_table_merged("portal_dashboards")
-    by_asset, _ = _index_permissions()
+    workspaces = catalog.workspaces if catalog else read_table_merged("portal_workspaces")
+    dashboards = catalog.dashboards if catalog else read_table_merged("portal_dashboards")
+    by_asset = catalog.permissions if catalog else _index_permissions(read_table_merged("portal_permissions"))
+    workspace_by_id = {str(w["workspace_id"]): w for w in workspaces}
 
     results: list[dict[str, Any]] = []
     for d in dashboards:
@@ -443,7 +470,7 @@ def list_authorized_dashboards(
         is_disc = bool(d.get("is_discoverable", True))
         if not has_access and not (include_discoverable and is_disc):
             continue
-        ws = workspaces.get(ws_id)
+        ws = workspace_by_id.get(ws_id)
         results.append(
             {
                 "dashboard_id": db_id,
@@ -500,9 +527,10 @@ def list_announcements_for_groups(effective_groups: list[str]) -> list[dict[str,
     return out
 
 
-def get_user_preferences(user_oid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def get_user_preferences(user_oid: str, *, catalog: SearchCatalog | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(pinned_items, recent_items)`` for ``user_oid``, capping recents at 15."""
-    rows = [r for r in read_table_merged("portal_preferences") if r.get("user_oid") == user_oid]
+    preferences = catalog.preferences if catalog else read_table_merged("portal_preferences")
+    rows = [r for r in preferences if r.get("user_oid") == user_oid]
     rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
     pins, recents = [], []
     for r in rows:

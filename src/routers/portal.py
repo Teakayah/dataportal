@@ -24,6 +24,7 @@ from src.db import (
     list_announcements_for_groups,
     list_authorized_dashboards,
     list_authorized_workspaces,
+    read_search_catalog,
     set_user_theme_mode,
     upsert_preference,
 )
@@ -212,17 +213,18 @@ async def unified_search(
     unless the caller is currently in admin group-simulation mode.
     """
     groups = user.effective_groups
-    pins, _ = get_user_preferences(user.oid)
+    catalog = read_search_catalog()
+    pins, _ = get_user_preferences(user.oid, catalog=catalog)
     pinned_ws = {p["asset_id"] for p in pins if p["asset_type"] == "workspace"}
     pinned_db = {p["asset_id"] for p in pins if p["asset_type"] == "dashboard"}
     pinned_tbl = {p["asset_id"] for p in pins if p["asset_type"] == "table"}
 
     needle = q.strip().lower()
     all_ws = list_authorized_workspaces(
-        groups, include_discoverable=include_discoverable, pinned_ids=pinned_ws
+        groups, include_discoverable=include_discoverable, pinned_ids=pinned_ws, catalog=catalog
     )
     all_db = list_authorized_dashboards(
-        groups, include_discoverable=include_discoverable, pinned_ids=pinned_db
+        groups, include_discoverable=include_discoverable, pinned_ids=pinned_db, catalog=catalog
     )
 
     matched_ws = [
