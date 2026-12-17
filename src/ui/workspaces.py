@@ -21,6 +21,8 @@ from src.db import (
     list_authorized_workspaces,
     upsert_preference,
 )
+from src.ui.cards import load_link_access, open_table_preview
+from src.ui.fragments import Refresh, render_guarded_fragment
 from src.ui.i18n import (
     format_domain,
     format_group_list,
@@ -54,6 +56,7 @@ def _render_workspace_card(
     *,
     ws_filter: str | None,
     locale: str,
+    refresh: Refresh,
 ) -> None:
     ws_id = ws["workspace_id"]
     is_filtered = ws_filter == ws_id
@@ -122,14 +125,14 @@ def _render_workspace_card(
                     }
                     st.rerun()
 
-            if st.button(
+            st.button(
                 t("workspaces.show_all" if is_filtered else "workspaces.filter_reports", locale=locale),
                 key=f"ws_filt_{ws_id}",
                 type="primary" if is_filtered else "secondary",
                 icon=material_icon("filter"),
-            ):
-                st.session_state["portal_workspace_filter"] = None if is_filtered else ws_id
-                st.rerun()
+                on_click=st.session_state.update,
+                kwargs={"portal_workspace_filter": None if is_filtered else ws_id},
+            )
 
             is_pinned = bool(ws["is_pinned"])
             if st.button(
@@ -138,14 +141,16 @@ def _render_workspace_card(
                 icon=material_icon("pin"),
             ):
                 _toggle_pin(user, "workspace", ws_id, is_pinned, locale=locale)
-                st.rerun()
+                refresh()
 
 
 def _render_dashboard_card(
     user: AuthenticatedUser,
     db: dict[str, Any],
     *,
+    authorized_table_names: set[str],
     locale: str,
+    refresh: Refresh,
 ) -> None:
     db_id = db["dashboard_id"]
     container_key = f"portal_card_feat_db_{db_id}" if db.get("is_featured") else f"portal_card_db_{db_id}"
@@ -170,11 +175,15 @@ def _render_dashboard_card(
             meta_lines=[refresh_meta],
         )
 
-        linked_tables = list(db.get("linked_tables") or ())
+        linked_tables = [
+            (index, table)
+            for index, table in enumerate(db.get("linked_tables") or ())
+            if table in authorized_table_names
+        ]
         if linked_tables:
             st.caption(t("workspaces.underlying_definitions", locale=locale))
             with st.container(horizontal=True, gap="small"):
-                for idx, tbl in enumerate(linked_tables):
+                for idx, tbl in linked_tables:
                     btn_key = f"db_tbl_{db_id}" if idx == 0 else f"db_tbl_{db_id}_{idx}"
                     if st.button(
                         format_table_title(tbl),
@@ -182,10 +191,7 @@ def _render_dashboard_card(
                         help=tbl,
                         icon=material_icon("book"),
                     ):
-                        st.session_state["portal_access_target"] = None
-                        st.session_state["portal_selected_table"] = tbl
-                        st.session_state["portal_last_logged_table"] = None
-                        st.rerun()
+                        open_table_preview(tbl)
 
         with st.container(horizontal=True, gap="small"):
             tracked_db = tracked_asset_url(
@@ -223,7 +229,7 @@ def _render_dashboard_card(
                 icon=material_icon("pin"),
             ):
                 _toggle_pin(user, "dashboard", db_id, is_pinned, locale=locale)
-                st.rerun()
+                refresh()
 
 
 def _render_domain_filter_pills(domains: list[str], *, locale: str) -> str:
@@ -237,14 +243,13 @@ def _render_domain_filter_pills(domains: list[str], *, locale: str) -> str:
     with st.container(key="portal_domain_pills", horizontal=True, gap="small"):
         for dom in domain_options:
             lbl = t("workspaces.all_domains", locale=locale) if dom == "all" else format_domain(dom, locale=locale)
-            if st.button(
+            st.button(
                 lbl,
                 key=f"ws_dom_pill_{dom}",
                 type="primary" if cur_dom == dom else "secondary",
-            ):
-                st.session_state["portal_domain_filter"] = dom
-                st.session_state["portal_workspace_filter"] = None
-                st.rerun()
+                on_click=st.session_state.update,
+                kwargs={"portal_domain_filter": dom, "portal_workspace_filter": None},
+            )
     return cur_dom
 
 
@@ -292,6 +297,10 @@ def _render_user_access_requests(user: AuthenticatedUser, *, locale: str) -> Non
 
 def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Dashboards & Workspaces with domain pills, responsive 2-col cards, and modal dialogs."""
+    render_guarded_fragment(_render_workspaces, user, locale=locale)
+
+
+def _render_workspaces(user: AuthenticatedUser, locale: str, refresh: Refresh) -> None:
     render_section_header(
         t("workspaces.title", locale=locale),
         eyebrow=t("workspaces.eyebrow", locale=locale),
@@ -332,24 +341,32 @@ def render_workspaces(user: AuthenticatedUser, *, locale: str) -> None:
     render_eyebrow(t("workspaces.workspaces_heading", locale=locale, count=format_number_locale(len(workspaces), locale=locale)))
     _render_card_grid(
         workspaces,
-        lambda ws: _render_workspace_card(user, ws, ws_filter=ws_filter, locale=locale),
+        lambda ws: _render_workspace_card(user, ws, ws_filter=ws_filter, locale=locale, refresh=refresh),
         empty_key="search.empty_title",
         locale=locale,
     )
 
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
         render_eyebrow(t("workspaces.dashboards_heading", locale=locale, count=format_number_locale(len(dashboards), locale=locale)))
-        if ws_filter and st.button(
-            t("workspaces.clear_workspace_filter", locale=locale),
-            key="ws_clear_filter",
-            icon=material_icon("x"),
-        ):
-            st.session_state["portal_workspace_filter"] = None
-            st.rerun()
+        if ws_filter:
+            st.button(
+                t("workspaces.clear_workspace_filter", locale=locale),
+                key="ws_clear_filter",
+                icon=material_icon("x"),
+                on_click=st.session_state.update,
+                kwargs={"portal_workspace_filter": None},
+            )
+
+    authorized_table_names = load_link_access(user, {
+        name for dashboard in dashboards for name in dashboard.get("linked_tables") or ()
+        if isinstance(name, str) and 0 < len(name) <= 1024
+    })
 
     _render_card_grid(
         dashboards,
-        lambda db: _render_dashboard_card(user, db, locale=locale),
+        lambda db: _render_dashboard_card(
+            user, db, authorized_table_names=authorized_table_names, locale=locale, refresh=refresh,
+        ),
         empty_key="overview.no_featured",
         locale=locale,
     )

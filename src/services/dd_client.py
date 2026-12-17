@@ -1,8 +1,11 @@
 """Companion Data Dictionary client (``dd-api`` HTTP with RO DuckDB and demo fallbacks)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -10,7 +13,8 @@ from urllib.parse import quote
 
 import duckdb
 import httpx
-from platform_core.http_client import ServiceTransportPool
+from platform_core.performance import Operation, measure
+from platform_core.http_client import ServiceTransportPool, create_sync_client, service_tls_context
 
 from src.config import dictionary_api_required, get_dd_api_url, get_duckdb_catalog_path
 from src.db import _group_placeholders, read_ro_table
@@ -19,6 +23,115 @@ from src.services.demo_handoff import dictionary_table_link
 logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 dictionary_pool = ServiceTransportPool()
+_streamlit_transport: httpx.HTTPTransport | None = None
+
+
+class _BorrowedSyncTransport(httpx.BaseTransport):
+    """Forward requests while keeping the pool open across callers."""
+
+    def __init__(self, transport: httpx.HTTPTransport) -> None:
+        self._transport = transport
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._transport.handle_request(request)
+
+
+@contextmanager
+def streamlit_dictionary_pool() -> Iterator[None]:
+    """Own a thread-safe pool for a single Streamlit server process."""
+    global _streamlit_transport
+    if not get_dd_api_url():
+        yield
+        return
+    with httpx.HTTPTransport(
+        verify=service_tls_context(),
+        trust_env=False,
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=16, keepalive_expiry=15),
+    ) as transport:
+        _streamlit_transport = transport
+        try:
+            yield
+        finally:
+            _streamlit_transport = None
+
+
+async def _dictionary_request(
+    url: str, bearer_token: str, *, params: dict[str, str | int] | None = None, names: list[str] | None = None,
+) -> httpx.Response:
+    headers = {"Authorization": f"Bearer {bearer_token}"}
+    transport = _streamlit_transport
+    if transport is not None and dictionary_pool.borrow() is None:
+        def request() -> httpx.Response:
+            # Each call owns its headers and cookies. Only sockets cross sessions and loops.
+            with create_sync_client(transport=_BorrowedSyncTransport(transport)) as client:
+                if names is not None:
+                    return client.post(url, json={"names": names}, headers=headers)
+                return client.get(url, params=params, headers=headers)
+
+        return await asyncio.to_thread(request)
+    async with dictionary_pool.client() as client:
+        if names is not None:
+            return await client.post(url, json={"names": names}, headers=headers)
+        return await client.get(url, params=params, headers=headers)
+
+
+async def _dictionary_get(
+    url: str, bearer_token: str, *, params: dict[str, str | int] | None = None,
+) -> httpx.Response:
+    return await _dictionary_request(url, bearer_token, params=params)
+
+
+def _local_link_access(groups: list[str], names: list[str]) -> set[str]:
+    path = get_duckdb_catalog_path()
+    if not Path(path).is_file():
+        return {row["full_name"] for row in _query_demo_uc_tables(groups, set(), None)}.intersection(names)
+    ph, params = _group_placeholders(groups)
+    placeholders = ", ".join("?" for _ in names)
+    with duckdb.connect(path, read_only=True) as db:
+        rows = db.execute(
+            f"SELECT DISTINCT m.full_name FROM tables_metadata m "  # nosec B608
+            f"JOIN permissions_cache p ON m.full_name = p.table_full_name "
+            f"WHERE (p.principal IN ({ph}) OR p.principal = 'SELECT_ALL_USERS') "
+            f"AND m.full_name IN ({placeholders})", [*params, *names],
+        ).fetchall()
+    return {name for name, in rows}
+
+
+async def authorized_link_names(
+    groups: list[str], names: set[str], token: str | None, is_simulating: bool,
+) -> set[str]:
+    """Check only displayed links. Discard every batch if any check fails."""
+    api = get_dd_api_url()
+    requested = sorted(names)
+    if not api:
+        if dictionary_api_required() or not requested:
+            return set()
+        try:
+            return _local_link_access(groups, requested)
+        except (duckdb.Error, OSError):
+            return set()
+    if not token or is_simulating:
+        return set()
+    allowed: set[str] = set()
+    for start in range(0, len(requested), 100):
+        batch = requested[start:start + 100]
+        with measure(Operation.WORKSPACE_ACCESS) as sample:
+            sample.items = len(batch)
+            try:
+                response = await _dictionary_request(f"{api}/api/v1/tables/authorized-names", token, names=batch)
+                sample.response_bytes = len(response.content)
+                if response.status_code != 200:
+                    sample.failed = True
+                    return set()
+                result = response.json()
+                if not isinstance(result, list) or any(not isinstance(n, str) or n not in batch for n in result):
+                    sample.failed = True
+                    return set()
+                allowed.update(result)
+            except (httpx.HTTPError, ValueError):
+                sample.failed = True
+                return set()
+    return allowed
 
 
 def is_valid_table_segment(segment: str) -> bool:
@@ -181,23 +294,19 @@ async def list_authorized_tables(
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
         try:
-            async with dictionary_pool.client() as client:
-                resp = await client.get(
-                    f"{dd_api}/api/v1/tables",
-                    headers={"Authorization": f"Bearer {bearer_token}"},
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    normalized: list[dict[str, Any]] = []
-                    for row in data:
-                        normalized.append({
-                            **row,
-                            "domain": row.get("domain") or str(row.get("schema_name") or "").title(),
-                            "steward_email": row.get("steward_email"),
-                        })
-                    return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in normalized]
-                if resp.status_code in (401, 403):
-                    return None
+            resp = await _dictionary_get(f"{dd_api}/api/v1/tables", bearer_token)
+            if resp.status_code == 200:
+                data = resp.json()
+                normalized: list[dict[str, Any]] = []
+                for row in data:
+                    normalized.append({
+                        **row,
+                        "domain": row.get("domain") or str(row.get("schema_name") or "").title(),
+                        "steward_email": row.get("steward_email"),
+                    })
+                return [{**row, "is_pinned": row.get("full_name", "") in pinned} for row in normalized]
+            if resp.status_code in (401, 403):
+                return None
         except Exception as exc:
             logger.debug("dd-api unreachable (%s), using local Unity Catalog cache.", exc)
 
@@ -227,33 +336,31 @@ async def search_table_page(
     pinned = pinned_ids or set()
     if dd_api and bearer_token and not is_simulating:
         try:
-            async with dictionary_pool.client() as client:
-                resp = await client.get(
-                    f"{dd_api}/api/v1/search/datasets",
-                    params={"q": query, "offset": offset, "limit": limit},
-                    headers={"Authorization": f"Bearer {bearer_token}"},
-                )
-                if resp.status_code in (401, 403):
-                    return None
-                resp.raise_for_status()
-                page = resp.json()
-                rows = []
-                for result in page["results"]:
-                    full_name = result["full_name"]
-                    catalog, schema, table = full_name.split(".", maxsplit=2)
-                    rows.append({
-                        **result,
-                        "catalog_name": result.get("catalog_name") or catalog,
-                        "schema_name": result.get("schema_name") or schema,
-                        "table_name": result.get("table_name") or table,
-                        "table_description": result.get("table_description") or "",
-                        "domain": result.get("domain") or schema.title(),
-                    })
-                total_count = int(page["total_count"])
-                return DatasetPage(
-                    [{**row, "is_pinned": row["full_name"] in pinned} for row in rows],
-                    total_count,
-                )
+            resp = await _dictionary_get(
+                f"{dd_api}/api/v1/search/datasets", bearer_token,
+                params={"q": query, "offset": offset, "limit": limit},
+            )
+            if resp.status_code in (401, 403):
+                return None
+            resp.raise_for_status()
+            page = resp.json()
+            rows = []
+            for result in page["results"]:
+                full_name = result["full_name"]
+                catalog, schema, table = full_name.split(".", maxsplit=2)
+                rows.append({
+                    **result,
+                    "catalog_name": result.get("catalog_name") or catalog,
+                    "schema_name": result.get("schema_name") or schema,
+                    "table_name": result.get("table_name") or table,
+                    "table_description": result.get("table_description") or "",
+                    "domain": result.get("domain") or schema.title(),
+                })
+            total_count = int(page["total_count"])
+            return DatasetPage(
+                [{**row, "is_pinned": row["full_name"] in pinned} for row in rows],
+                total_count,
+            )
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             logger.debug("Dictionary dataset search unavailable (%s).", type(exc).__name__)
 
@@ -294,27 +401,23 @@ async def get_table_detail(
 
     if dd_api and bearer_token and not is_simulating:
         try:
-            async with dictionary_pool.client() as client:
-                c_seg, s_seg, t_seg = (quote(p, safe="") for p in parts)
-                resp = await client.get(
-                    f"{dd_api}/api/v1/tables/{c_seg}/{s_seg}/{t_seg}",
-                    headers={"Authorization": f"Bearer {bearer_token}"},
-                )
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    detail_data = {
-                        "full_name": payload["full_name"],
-                        "description": payload.get("description"),
-                        "steward_email": payload.get("steward_email"),
-                        "domain": payload.get("domain") or parts[1].title(),
-                        "dq_score": payload.get("dq_score"),
-                        "dq_status": payload.get("dq_status"),
-                        "columns": payload.get("columns", []),
-                        "dd_app_link": dd_link,
-                    }
-                    return dict(detail_data)
-                if resp.status_code in (401, 403, 404):
-                    return None
+            c_seg, s_seg, t_seg = (quote(p, safe="") for p in parts)
+            resp = await _dictionary_get(f"{dd_api}/api/v1/tables/{c_seg}/{s_seg}/{t_seg}", bearer_token)
+            if resp.status_code == 200:
+                payload = resp.json()
+                detail_data = {
+                    "full_name": payload["full_name"],
+                    "description": payload.get("description"),
+                    "steward_email": payload.get("steward_email"),
+                    "domain": payload.get("domain") or parts[1].title(),
+                    "dq_score": payload.get("dq_score"),
+                    "dq_status": payload.get("dq_status"),
+                    "columns": payload.get("columns", []),
+                    "dd_app_link": dd_link,
+                }
+                return dict(detail_data)
+            if resp.status_code in (401, 403, 404):
+                return None
         except Exception as exc:
             logger.debug("dd-api detail unreachable (%s), using local RO DuckDB.", exc)
 

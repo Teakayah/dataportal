@@ -41,6 +41,7 @@ from src.services.analytics import (
     get_utilization_insights,
 )
 from src.services.pbi_sync import run_powerbi_sync
+from src.ui.fragments import Refresh, render_guarded_fragment
 from src.ui.i18n import (
     format_date_locale,
     format_department,
@@ -57,8 +58,7 @@ from src.ui.state import run_async
 def _render_insights_toolbar(user: AuthenticatedUser, *, locale: str) -> None:
     """Render refresh, CSV export, and operator sync actions."""
     with st.container(horizontal=True, gap="small"):
-        if st.button(t("admin.refresh", locale=locale), key="admin_refresh_insights", icon=material_icon("refresh")):
-            st.rerun()
+        st.button(t("admin.refresh", locale=locale), key="admin_refresh_insights", icon=material_icon("refresh"))
         if user.is_admin:
             csv_data = export_events_csv(days=30)
             st.download_button(
@@ -261,15 +261,17 @@ def _render_insights(user: AuthenticatedUser, *, locale: str) -> None:
     insights = get_utilization_insights(days=30)
     _render_insights_kpis(insights["summary"], locale=locale)
 
-    if st.button(
-        t("admin.view_search_gaps", locale=locale), key="admin_view_search_gaps", icon=material_icon("search"),
-    ):
-        st.session_state["portal_admin_subtab"] = "search_gaps"
-        st.rerun()
+    st.button(
+        t("admin.view_search_gaps", locale=locale),
+        key="admin_view_search_gaps",
+        icon=material_icon("search"),
+        on_click=st.session_state.update,
+        kwargs={"portal_admin_subtab": "search_gaps"},
+    )
 
     _render_insights_breakdowns(insights, locale=locale)
 
-def _render_search_gaps(user: AuthenticatedUser, *, locale: str) -> None:
+def _render_search_gaps(user: AuthenticatedUser, *, locale: str, refresh: Refresh) -> None:
     title = t("admin.search_gaps_tab", locale=locale)
     render_section_header(title, subtitle=t("admin.search_gaps_scope", locale=locale))
     days = st.selectbox(
@@ -303,7 +305,7 @@ def _render_search_gaps(user: AuthenticatedUser, *, locale: str) -> None:
             st.session_state["portal_catalog_prefill_title"] = query
             st.session_state["portal_pending_catalog_prefill"] = query
             st.session_state["portal_admin_subtab"] = "catalog"
-            st.rerun()
+            refresh()
 
 
 def _render_requests_panel(user: AuthenticatedUser, *, locale: str) -> None:
@@ -713,6 +715,10 @@ def _render_catalog_and_requests(user: AuthenticatedUser, *, locale: str) -> Non
 
 def render_admin(user: AuthenticatedUser, *, locale: str) -> None:
     """Render Stewardship Admin area strictly gated on admin/scoped roles."""
+    render_guarded_fragment(_render_admin, user, locale=locale)
+
+
+def _render_admin(user: AuthenticatedUser, locale: str, refresh: Refresh) -> None:
     if not user.has_role("operations_viewer", "service_operator", "access_approver"):
         st.error(t("errors.http_403", locale=locale))
         return
@@ -737,14 +743,14 @@ def render_admin(user: AuthenticatedUser, *, locale: str) -> None:
 
     with st.container(key="portal_stewardship_nav", horizontal=True, gap="small"):
         for sid, slabel, sicon in available_subtabs:
-            if st.button(
+            st.button(
                 slabel,
                 key=f"admin_subtab_{sid}",
                 type="primary" if cur_sub == sid else "secondary",
                 icon=material_icon(sicon),
-            ):
-                st.session_state["portal_admin_subtab"] = sid
-                st.rerun()
+                on_click=st.session_state.update,
+                kwargs={"portal_admin_subtab": sid},
+            )
 
     st.divider()
     if cur_sub == "insights":
@@ -752,4 +758,4 @@ def render_admin(user: AuthenticatedUser, *, locale: str) -> None:
     elif cur_sub == "catalog":
         _render_catalog_and_requests(user, locale=locale)
     elif cur_sub == "search_gaps":
-        _render_search_gaps(user, locale=locale)
+        _render_search_gaps(user, locale=locale, refresh=refresh)

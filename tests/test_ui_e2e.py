@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from src.db import (
@@ -80,6 +81,66 @@ def test_home_search_and_featured_definition_follow_real_navigation(client):
     assert not at.exception
     at.button(key="ws_close_table_detail").click().run()
     assert at.session_state["portal_selected_table"] is None
+    assert not at.exception
+
+
+def test_workspace_filters_and_overview_favorites_stay_in_sync(client):
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+
+    dashboard_id = "db-budget-variance"
+    feature_pin = f"ov_feat_pin_{dashboard_id}"
+    shelf_remove = f"pin_rm_dashboard_{dashboard_id}"
+    assert at.button(key=feature_pin).label == "Pinned"
+    at.button(key=shelf_remove).click().run()
+    assert at.button(key=feature_pin).label == "Pin"
+    assert not any(button.key == shelf_remove for button in at.button)
+    at.button(key=feature_pin).click().run()
+    assert at.button(key=feature_pin).label == "Pinned"
+    assert any(button.key == shelf_remove for button in at.button)
+
+    at.button(key="platform_nav_workspaces").click().run()
+    at.toggle(key="ws_include_discoverable_toggle").set_value(True).run()
+    at.button(key="ws_dom_pill_Finance").click().run()
+    assert at.session_state["portal_domain_filter"] == "Finance"
+    workspace_id = "ws-finance-treasury"
+    at.button(key=f"ws_filt_{workspace_id}").click().run()
+    assert at.session_state["portal_workspace_filter"] == workspace_id
+    at.button(key="ws_clear_filter").click().run()
+    assert at.session_state["portal_workspace_filter"] is None
+    assert at.session_state["portal_domain_filter"] == "Finance"
+    assert at.session_state["portal_tab"] == "workspaces"
+    assert not at.exception
+
+
+@pytest.mark.parametrize("catalog", [None, [], [{"full_name": "research_org.finance.encumbrances"}]])
+def test_dashboard_links_require_current_dictionary_access(client, monkeypatch, catalog):
+    load_catalog = AsyncMock(return_value=catalog)
+    monkeypatch.setattr("src.ui.cards.list_authorized_tables", load_catalog)
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at.button(key="platform_persona_finance").click().run()
+
+    overview_prefix = "ov_linked_db-budget-variance_"
+    overview_keys = {button.key for button in at.button if (button.key or "").startswith(overview_prefix)}
+    assert overview_keys == ({f"{overview_prefix}research_org.finance.encumbrances"} if catalog else set())
+    load_catalog.assert_awaited_once()
+
+    load_links = AsyncMock(return_value={row["full_name"] for row in catalog or []})
+    monkeypatch.setattr("src.ui.cards.authorized_link_names", load_links)
+    load_catalog.reset_mock()
+    at.button(key="platform_nav_workspaces").click().run()
+    workspace_prefix = "db_tbl_db-budget-variance"
+    workspace_keys = {button.key for button in at.button if (button.key or "").startswith(workspace_prefix)}
+    assert workspace_keys == ({f"{workspace_prefix}_2"} if catalog else set())
+    load_catalog.assert_not_awaited()
+    load_links.assert_awaited_once()
+    assert "research_org.finance.encumbrances" in load_links.await_args.args[1]
+
+    if catalog:
+        load_links.return_value = set()
+        at.button(key=f"{workspace_prefix}_2").click().run()
+        assert at.session_state["portal_selected_table"] is None
+        assert not any((button.key or "").startswith(workspace_prefix) for button in at.button)
     assert not at.exception
 
 
@@ -165,7 +226,10 @@ def test_tables_only_search_skips_power_bi_lookups(client):
     at = AppTest.from_file(APP_PATH, default_timeout=15).run()
     at.button(key="platform_persona_finance").click().run()
     at.button(key="platform_nav_search").click().run()
+    at.text_input(key="search_query_input").set_value("encumbrance").run()
     at.button(key="search_scope_pill_tables").click().run()
+    assert at.text_input(key="search_query_input").value == "encumbrance"
+    assert at.session_state["portal_search_scope"] == "tables"
 
     with patch("src.ui.search.list_authorized_workspaces") as workspaces, patch(
         "src.ui.search.list_authorized_dashboards"

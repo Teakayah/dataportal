@@ -1,6 +1,7 @@
 """Unified Search view across Power BI workspaces/dashboards and Data Dictionary tables."""
 from __future__ import annotations
 
+from platform_core.performance import Operation, measure
 import streamlit as st
 from platform_ui.components import render_editorial_card_body, render_eyebrow, render_section_header
 from platform_ui.icons import material_icon
@@ -18,6 +19,7 @@ from src.platform_auth import dictionary_access_token
 from src.services.dd_client import search_table_page
 from src.services.demo_handoff import dictionary_table_link
 from src.ui.cards import open_access_request, open_table_preview
+from src.ui.fragments import Refresh, render_guarded_fragment
 from src.ui.i18n import format_domain, format_number_locale, format_table_title, t
 from src.ui.state import (
     log_ui_event,
@@ -101,13 +103,13 @@ def _render_search_filters(*, locale: str) -> tuple[str, str, bool]:
 
         with st.container(key="portal_scope_pills", horizontal=True, vertical_alignment="center", gap="small"):
             for scope_id, scope_key in (("all", "search.all"), ("pbi", "search.pbi_only"), ("tables", "search.tables_only")):
-                if st.button(
+                st.button(
                     t(scope_key, locale=locale),
                     key=f"search_scope_pill_{scope_id}",
                     type="primary" if cur_scope == scope_id else "secondary",
-                ):
-                    st.session_state["portal_search_scope"] = scope_id
-                    st.rerun()
+                    on_click=st.session_state.update,
+                    args=({"portal_search_scope": scope_id},),
+                )
 
             st.caption(t("search.try_label", locale=locale), width="content")
             for term, topic_key in _SAMPLE_TOPICS:
@@ -123,21 +125,25 @@ def _render_search_filters(*, locale: str) -> tuple[str, str, bool]:
     return query, cur_scope, include_disc
 
 
+def _open_assistant_for_search(query: str) -> None:
+    st.session_state["portal_assistant_question"] = query
+    st.session_state["portal_pending_assistant_question"] = query
+    st.session_state["portal_tab"] = "assistant"
+    sync_tab_to_query_params("assistant")
+
+
 def _render_empty_search(stripped: str, *, locale: str) -> None:
     with st.container(border=True):
         st.subheader(t("search.empty_title", locale=locale), anchor=False)
         st.write(t("search.empty_body", locale=locale))
-        if st.button(
+        st.button(
             t("overview.open_assistant", locale=locale),
             key="search_empty_assistant",
             type="primary",
             icon=material_icon("compass"),
-        ):
-            st.session_state["portal_assistant_question"] = stripped
-            st.session_state["portal_pending_assistant_question"] = stripped
-            st.session_state["portal_tab"] = "assistant"
-            sync_tab_to_query_params("assistant")
-            st.rerun()
+            on_click=_open_assistant_for_search,
+            args=(stripped,),
+        )
 
 
 def _render_pbi_hit_grid(
@@ -288,6 +294,11 @@ def _render_table_hits(
 
 
 def render_search(user: AuthenticatedUser, *, locale: str) -> None:
+    """Keep search interactions local while checking the session on every fragment rerun."""
+    render_guarded_fragment(_render_search, user, locale=locale)
+
+
+def _render_search(user: AuthenticatedUser, locale: str, refresh: Refresh) -> None:
     """Render Unified Search across Power BI + Data Dictionary without rerun telemetry spam."""
     render_section_header(
         t("nav.search", locale=locale),
@@ -347,7 +358,10 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
                 limit=_DATASET_PAGE_SIZE,
             )
 
-        page = run_async(_load_search_page())
+        with measure(Operation.PORTAL_SEARCH) as sample:
+            page = run_async(_load_search_page())
+            sample.failed = page is None
+            sample.items = 0 if page is None else len(page.results)
         if page is None:
             dictionary_unavailable = True
             st.warning(t("app.dictionary_unavailable", locale=locale))
@@ -356,7 +370,7 @@ def render_search(user: AuthenticatedUser, *, locale: str) -> None:
             table_count = page.total_count
             if offset and offset >= table_count:
                 st.session_state["portal_dataset_offset"] = 0
-                st.rerun()
+                refresh()
 
     total = len(matched_ws) + len(matched_db) + table_count
     search_sig = (page_sig, cur_scope, include_disc)

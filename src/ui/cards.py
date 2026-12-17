@@ -9,6 +9,8 @@ from platform_ui.components import render_editorial_card_body
 from platform_ui.icons import material_icon
 
 from src.auth import AuthenticatedUser
+from src.platform_auth import dictionary_access_token
+from src.services.dd_client import authorized_link_names, list_authorized_tables
 from src.services.demo_handoff import dictionary_table_link
 from src.ui.i18n import (
     format_domain,
@@ -17,7 +19,34 @@ from src.ui.i18n import (
     format_table_title,
     t,
 )
-from src.ui.state import tracked_asset_url
+from src.ui.state import run_async, tracked_asset_url
+
+
+def load_link_access(user: AuthenticatedUser, names: set[str]) -> set[str]:
+    if not names:
+        return set()
+
+    async def load():
+        token = await dictionary_access_token(user)
+        return await authorized_link_names(user.effective_groups, names, token, user.is_simulating)
+
+    return run_async(load())
+
+
+def load_authorized_tables(
+    user: AuthenticatedUser, *, pinned_ids: set[str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Load the current user's Dictionary catalog for cards with linked tables."""
+    async def load():
+        token = await dictionary_access_token(user)
+        return await list_authorized_tables(
+            user.effective_groups,
+            bearer_token=token,
+            is_simulating=user.is_simulating,
+            pinned_ids=pinned_ids,
+        )
+
+    return run_async(load())
 
 
 def open_table_preview(full_name: str) -> None:

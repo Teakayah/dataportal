@@ -26,9 +26,9 @@ from src.db import (
     list_authorized_workspaces,
     upsert_preference,
 )
-from src.platform_auth import dictionary_access_token
-from src.services.dd_client import list_authorized_tables
 from src.services.demo_handoff import dictionary_handoff_url
+from src.ui.cards import load_authorized_tables, open_table_preview
+from src.ui.fragments import Refresh, render_guarded_fragment
 from src.ui.i18n import (
     format_date_locale,
     format_department,
@@ -39,7 +39,6 @@ from src.ui.i18n import (
 )
 from src.ui.state import (
     push_toast,
-    run_async,
     sync_tab_to_query_params,
     tracked_asset_url,
 )
@@ -55,13 +54,6 @@ def _open_search(query: str) -> None:
     st.session_state["portal_pending_search_query"] = query
     st.session_state["portal_last_logged_search"] = None
     _navigate("search")
-
-
-def _open_table_modal(table: str) -> None:
-    """Open the dataset definition modal in place on Overview without switching tabs."""
-    st.session_state["portal_access_target"] = None
-    st.session_state["portal_selected_table"] = table
-    st.session_state["portal_last_logged_table"] = None
 
 
 def _render_search_banner(
@@ -213,6 +205,7 @@ def _toggle_pin(
     pinned: bool,
     *,
     locale: str,
+    refresh: Refresh,
 ) -> None:
     if pinned:
         delete_preference(user.oid, asset_type, asset_id, "pin")
@@ -220,6 +213,7 @@ def _toggle_pin(
     else:
         upsert_preference(user.oid, asset_type, asset_id, "pin")
         push_toast(t("shelf.toast_pinned", locale=locale), icon=material_icon("pin"))
+    refresh()
 
 
 def _render_featured(
@@ -228,6 +222,7 @@ def _render_featured(
     tables: dict[str, dict[str, Any]],
     *,
     locale: str,
+    refresh: Refresh,
 ) -> None:
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
         st.header(t("overview.featured_title", locale=locale), anchor=False, width="content")
@@ -254,18 +249,17 @@ def _render_featured(
                 description=dash["description"],
                 badge=(t("overview.included_access", locale=locale), "granted", "check"),
             )
-            linked_tables = [name for name in dash.get("linked_tables", ()) if not tables or name in tables]
+            linked_tables = [name for name in dash.get("linked_tables", ()) if name in tables]
             if linked_tables:
                 with st.container(horizontal=True, gap="small"):
                     for name in linked_tables:
-                        st.button(
+                        if st.button(
                             format_table_title(name),
                             key=f"ov_linked_{dashboard_id}_{name}",
                             help=name,
                             icon=material_icon("book"),
-                            on_click=_open_table_modal,
-                            args=(name,),
-                        )
+                        ):
+                            open_table_preview(name)
             with st.container(horizontal=True, gap="small"):
                 tracked_url = tracked_asset_url(
                     "dashboard",
@@ -281,14 +275,12 @@ def _render_featured(
                         icon=material_icon("external"),
                     )
                 is_pinned = bool(dash["is_pinned"])
-                st.button(
+                if st.button(
                     t("workspaces.pinned" if is_pinned else "workspaces.pin", locale=locale),
                     key=f"ov_feat_pin_{dashboard_id}",
                     icon=material_icon("pin"),
-                    on_click=_toggle_pin,
-                    args=(user, "dashboard", dashboard_id, is_pinned),
-                    kwargs={"locale": locale},
-                )
+                ):
+                    _toggle_pin(user, "dashboard", dashboard_id, is_pinned, locale=locale, refresh=refresh)
 
 
 def _render_shelf_asset_action(
@@ -303,14 +295,13 @@ def _render_shelf_asset_action(
 ) -> None:
     """Render an open-modal or tracked external link button for a shelf asset."""
     if asset_type == "table":
-        st.button(
+        if st.button(
             label,
             key=btn_key,
             help=help_text,
             icon=material_icon("book"),
-            on_click=_open_table_modal,
-            args=(asset_id,),
-        )
+        ):
+            open_table_preview(asset_id)
         return
     url_field = "embed_or_deep_url" if asset_type == "dashboard" else "workspace_url"
     tracked = tracked_asset_url(
@@ -331,6 +322,7 @@ def _render_shelf_pins(
     by_type: dict[str, dict[str, dict[str, Any]]],
     *,
     locale: str,
+    refresh: Refresh,
 ) -> None:
     """Render pinned assets drawer on the right shelf."""
     visible_pins = [item for item in pins if item["asset_id"] in by_type.get(item["asset_type"], {})]
@@ -359,15 +351,13 @@ def _render_shelf_pins(
                         btn_key=f"pin_open_{atype}_{aid}",
                         help_text=aid if atype == "table" else None,
                     )
-                    st.button(
+                    if st.button(
                         "",
                         key=f"pin_rm_{atype}_{aid}",
                         help=t("shelf.remove", locale=locale, item=title),
                         icon=material_icon("x"),
-                        on_click=_toggle_pin,
-                        args=(user, atype, aid, True),
-                        kwargs={"locale": locale},
-                    )
+                    ):
+                        _toggle_pin(user, atype, aid, True, locale=locale, refresh=refresh)
 
 
 def _render_shelf_definitions(
@@ -376,6 +366,7 @@ def _render_shelf_definitions(
     tables: dict[str, dict[str, Any]],
     *,
     locale: str,
+    refresh: Refresh,
 ) -> None:
     """Render featured department table definitions on the right shelf."""
     department = format_department(user.department, locale=locale)
@@ -394,24 +385,21 @@ def _render_shelf_definitions(
         for name in display_tables:
             is_tbl_pinned = name in pinned_table_ids
             with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-                st.button(
+                if st.button(
                     format_table_title(name),
                     key=f"ov_definition_{name}",
                     help=str(tables[name].get("table_description") or name),
                     icon=material_icon("book"),
-                    on_click=_open_table_modal,
-                    args=(name,),
-                )
-                st.button(
+                ):
+                    open_table_preview(name)
+                if st.button(
                     "",
                     key=f"ov_def_pin_{name}",
                     help=t("shelf.unpin" if is_tbl_pinned else "shelf.pin", locale=locale, item=format_table_title(name)),
                     icon=material_icon("pin"),
                     type="primary" if is_tbl_pinned else "secondary",
-                    on_click=_toggle_pin,
-                    args=(user, "table", name, is_tbl_pinned),
-                    kwargs={"locale": locale},
-                )
+                ):
+                    _toggle_pin(user, "table", name, is_tbl_pinned, locale=locale, refresh=refresh)
 
 
 def _render_shelf_recents(
@@ -452,15 +440,20 @@ def _render_shelf(
     tables: dict[str, dict[str, Any]],
     *,
     locale: str,
+    refresh: Refresh,
 ) -> None:
     by_type = {"workspace": workspaces, "dashboard": dashboards, "table": tables}
-    _render_shelf_pins(user, pins, by_type, locale=locale)
-    _render_shelf_definitions(user, pins, tables, locale=locale)
+    _render_shelf_pins(user, pins, by_type, locale=locale, refresh=refresh)
+    _render_shelf_definitions(user, pins, tables, locale=locale, refresh=refresh)
     _render_shelf_recents(user, recents, by_type, locale=locale)
 
 
 def render_overview(user: AuthenticatedUser, *, locale: str) -> None:
     """Render the role-filtered home page from the portal and Dictionary catalogs."""
+    render_guarded_fragment(_render_overview, user, locale=locale)
+
+
+def _render_overview(user: AuthenticatedUser, locale: str, refresh: Refresh) -> None:
     groups = user.effective_groups
     pins, recents = get_user_preferences(user.oid)
     pinned = {
@@ -470,16 +463,7 @@ def render_overview(user: AuthenticatedUser, *, locale: str) -> None:
 
     workspaces = list_authorized_workspaces(groups, include_discoverable=False, pinned_ids=pinned["workspace"])
     dashboards = list_authorized_dashboards(groups, include_discoverable=False, pinned_ids=pinned["dashboard"])
-    async def _load_tables():
-        tok = await dictionary_access_token(user)
-        return await list_authorized_tables(
-            groups,
-            bearer_token=tok,
-            is_simulating=user.is_simulating,
-            pinned_ids=pinned["table"],
-        )
-
-    tables = run_async(_load_tables())
+    tables = load_authorized_tables(user, pinned_ids=pinned["table"])
     table_map = {table["full_name"]: table for table in tables or []}
     visible_workspaces = {ws["workspace_id"]: ws for ws in workspaces if ws["has_access"]}
     visible_dashboards = {dash["dashboard_id"]: dash for dash in dashboards if dash["has_access"]}
@@ -495,7 +479,7 @@ def render_overview(user: AuthenticatedUser, *, locale: str) -> None:
 
     featured, shelf = st.columns([5, 3], gap="large")
     with featured, st.container(key="portal_featured_section"):
-        _render_featured(user, list(visible_dashboards.values()), table_map, locale=locale)
+        _render_featured(user, list(visible_dashboards.values()), table_map, locale=locale, refresh=refresh)
         notices = list_announcements_for_groups(groups)
         if notices:
             st.header(t("overview.announcements_title", locale=locale), anchor=False)
@@ -512,4 +496,6 @@ def render_overview(user: AuthenticatedUser, *, locale: str) -> None:
                         meta=date or None,
                     )
     with shelf, st.container(key="portal_shelf_section"):
-        _render_shelf(user, pins, recents, visible_workspaces, visible_dashboards, table_map, locale=locale)
+        _render_shelf(
+            user, pins, recents, visible_workspaces, visible_dashboards, table_map, locale=locale, refresh=refresh,
+        )

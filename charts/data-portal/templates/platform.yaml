@@ -5,7 +5,7 @@
 {{- $_ := set $app.Values.config "PORTAL_API_URL" (printf "%s://%s-api:%d" $scheme $fullname (int .Values.api.port)) -}}
 {{- $uiValues := deepCopy $app.Values -}}
 {{- $_ := unset $uiValues.secrets "CLIENT_SECRET" -}}
-{{- $ui := merge (dict "component" "app" "localApiPort" .Values.api.port "port" 8501 "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health" "Values" $uiValues "command" (list "streamlit" "run" "app.py" "--server.port=8501" "--server.address=0.0.0.0" "--server.headless=true")) $app -}}
+{{- $ui := merge (dict "component" "app" "localApiPort" .Values.api.port "port" 8501 "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health" "Values" $uiValues "command" (list "python" "-m" "src.streamlit_app" "--server.port=8501" "--server.address=0.0.0.0" "--server.headless=true")) $app -}}
 {{- $uiIngress := merge (dict "extraIngressPaths" $apiExtraPaths) $ui -}}
 {{- $apiSvcValues := merge (dict "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.api.port "targetPort" .Values.api.port)) $app.Values -}}
 {{- $apiCtx := merge (dict "component" "api" "port" .Values.api.port "livenessPath" "/health/live" "readinessPath" "/health/ready" "allowedIngressComponents" (list "app") "Values" $apiSvcValues "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%v" .Values.api.port))) $app -}}

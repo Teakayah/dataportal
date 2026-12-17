@@ -59,7 +59,7 @@ python scripts/configure_env.py portal.config.example.yaml --out-env .env --out-
 3. **Run the Streamlit UI** (in dev mock mode `ENVIRONMENT=development ENABLE_MOCK_AUTH=true`):
 
 ```bash
-ENVIRONMENT=development ENABLE_MOCK_AUTH=true streamlit run app.py --server.port 8501
+ENVIRONMENT=development ENABLE_MOCK_AUTH=true python -m src.streamlit_app --server.port 8501
 ```
 
 4. **Run the Stateless Portal API** (optional / companion REST API for Data Dictionary & Admin Console):
