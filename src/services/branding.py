@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import uuid
 from typing import Any, Optional
 
+from platform_core.bootstrap import public_bootstrap
+from platform_core.config import get_tenant_id
 from platform_ui.tokens import (
     ALLOWED_THEME_MODES,
     DEFAULT_DARK_TOKENS,
@@ -28,9 +31,12 @@ from src.db import (
     DEFAULT_LOGO_URL,
     DEFAULT_THEME_MODE,
     _utc_iso,
+    get_runtime,
     read_table_merged,
     write_upsert,
 )
+
+from src.config import get_environment
 
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
@@ -104,6 +110,27 @@ def get_active_brand_profile() -> dict[str, Any]:
         "published_by": "system",
         "published_at": _utc_iso(),
     }
+
+
+def get_cached_public_brand_profile() -> dict[str, Any]:
+    """Prepare the public sign-in brand once for replicas sharing this snapshot."""
+    rt = get_runtime()
+    namespace = hashlib.sha256(f"{get_environment()}:{get_tenant_id()}".encode()).hexdigest()[:24]
+
+    def revision() -> str:
+        # Generation and watermark are durable across replicas. The epoch changes
+        # on durable writes, including brand publication and restoration.
+        return json.dumps([
+            rt.ro_db.snapshot_version[0], rt.ro_db.watermark_iso,
+            rt.outbox.get_cache_epoch(),
+        ])
+
+    return public_bootstrap(
+        rt.redis,
+        key=f"portal:bootstrap:public-brand:v1:{namespace}",
+        revision=revision,
+        build=get_active_brand_profile,
+    )
 
 
 def list_brand_profiles() -> list[dict[str, Any]]:

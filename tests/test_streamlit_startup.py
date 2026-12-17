@@ -19,9 +19,15 @@ from src.services import dd_client
 
 
 def test_portal_warms_snapshot_before_streamlit_starts(client, monkeypatch):
+    import app
+
+    warmed = []
+    monkeypatch.setattr(app, "prepare_ui", lambda: warmed.append(True))
+
     def start(args, *, prog_name):
         assert args[:2] == ["run", "app.py"]
         assert db.get_runtime().catalog_base is not None
+        assert warmed == [True]
 
     monkeypatch.setattr(streamlit_app, "streamlit_main", start)
     streamlit_app.main()
@@ -34,7 +40,7 @@ def test_portal_requires_the_snapshot_in_a_deployed_ui(monkeypatch):
     def missing_snapshot():
         raise FileNotFoundError
 
-    monkeypatch.setattr(streamlit_app, "read_search_catalog", missing_snapshot)
+    monkeypatch.setattr(streamlit_app, "check_readiness", missing_snapshot)
     monkeypatch.setattr(streamlit_app, "streamlit_main", lambda *_a, **_kw: pytest.fail("Server started"))
     with pytest.raises(RuntimeError, match="Portal search catalog is not ready"):
         streamlit_app.main()

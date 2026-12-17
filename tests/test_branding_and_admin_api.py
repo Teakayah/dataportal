@@ -393,3 +393,24 @@ def test_oidc_return_to_open_redirect_guard_session_isolation_and_logout(client,
     client.cookies.clear()
     client.cookies.set("dd_portal_session", sid_fin)
     assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_public_brand_bootstrap_prepares_and_invalidates_cache(client, monkeypatch):
+    from unittest.mock import Mock
+
+    from src.db import get_runtime
+    from src.services import branding
+
+    runtime = get_runtime()
+    runtime.outbox.redis.incr(runtime.outbox.epoch_key)
+    build = Mock(wraps=branding.get_active_brand_profile)
+    monkeypatch.setattr(branding, "get_active_brand_profile", build)
+
+    profile = branding.get_cached_public_brand_profile()
+    assert profile["company_name"]
+    assert branding.get_cached_public_brand_profile() == profile
+    build.assert_called_once()
+
+    runtime.outbox.redis.incr(runtime.outbox.epoch_key)
+    assert branding.get_cached_public_brand_profile() == profile
+    assert build.call_count == 2

@@ -1,6 +1,8 @@
 """FastAPI application factory with ``platform_core.middleware`` and Portal v1 API."""
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,9 +12,13 @@ from platform_core.middleware import register_brand_asset_routes, register_platf
 from platform_ui.icons import FAVICON_PATH, LOGO_MARK_RAW_SVG
 
 from src.config import get_allowed_origins, get_environment, platform_auth_enabled
-from src.db import get_runtime
+from src.db import check_readiness, get_runtime
+from src.services.branding import get_cached_public_brand_profile
 from src.services.dd_client import dictionary_pool
 from src.routers import admin, auth_router, brand, health, portal
+
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -24,6 +30,13 @@ async def lifespan(app: FastAPI):
         validate_auth_config()
     browser_auth()
     get_runtime()
+    app.openapi()
+    try:
+        await asyncio.to_thread(check_readiness)
+        await asyncio.to_thread(get_cached_public_brand_profile)
+    except Exception as exc:
+        # The readiness endpoint still checks required storage while a snapshot starts.
+        logger.warning("Portal bootstrap will retry on access (%s).", type(exc).__name__)
     async with dictionary_pool.lifespan():
         yield
 

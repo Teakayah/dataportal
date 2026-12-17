@@ -7,10 +7,10 @@ import streamlit as st
 from platform_ui.components import render_notice_strip
 from platform_ui.icons import get_favicon_data_uri
 from platform_ui.state import hydrate_query_params
-from platform_ui.theme import get_cached_brand_client, get_theme_mode, inject_theme_css
+from platform_ui.theme import build_theme_css, get_cached_brand_client, get_theme_mode, inject_theme_css
 
 from src.config import get_portal_api_url
-from src.services.branding import get_active_brand_profile
+from src.services.branding import get_cached_public_brand_profile
 from src.ui.admin import render_admin
 from src.ui.assistant import render_assistant
 from src.ui.chrome import (
@@ -40,7 +40,14 @@ def _load_active_brand() -> dict:
             return get_cached_brand_client(api_url, ttl_seconds=30.0).get_active_profile()
         except Exception:
             pass
-    return get_active_brand_profile()
+    return get_cached_public_brand_profile()
+
+
+def prepare_ui() -> None:
+    """Prime public appearance assets without rendering a Streamlit session."""
+    get_favicon_data_uri()
+    profile = _load_active_brand()
+    build_theme_css(profile, theme_mode=profile.get("default_theme_mode", "light"))
 
 
 def _hydrate_tab_from_query_params() -> None:

@@ -202,6 +202,8 @@ def check_readiness() -> bool:
     rows = rt.ro_db.query("SELECT 1")
     if not rows or rows[0][0] != 1:
         raise RuntimeError("Read-only DuckDB readiness probe failed")
+    if rt.catalog_base is None or rt.catalog_base[0] != rt.ro_db.snapshot_version:
+        read_search_catalog()
     return True
 
 

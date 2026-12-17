@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Response, status
 
 from src.models import BrandProfileOut
-from src.services.branding import get_active_brand_profile, get_brand_logo
+from src.services.branding import get_cached_public_brand_profile, get_brand_logo
 
 router = APIRouter(prefix="/api/v1/brand", tags=["brand"])
 
@@ -12,7 +12,7 @@ router = APIRouter(prefix="/api/v1/brand", tags=["brand"])
 @router.get("/active", response_model=BrandProfileOut)
 async def get_active_brand():
     """Return the active company brand profile (public read for sign-in and companion apps)."""
-    return get_active_brand_profile()
+    return get_cached_public_brand_profile()
 
 
 @router.get("/logo/{asset_id}")
